@@ -79,6 +79,14 @@ def test_surface_distribution_hides_cad(qtbot, window, box_step):
     panel.surface_field.setCurrentIndex(panel.surface_field.findData("yPlus"))
     panel.surface_field.activated.emit(panel.surface_field.currentIndex())
     assert actor(window, "post_surface").mapper.array_name == "yPlus"
+    # 「モデル不透明度」は表面分布にも効く (床下の断面・流線を車体越しに見るため)
+    assert actor(window, "post_surface").prop.opacity == pytest.approx(1.0)
+    window.viewport.set_model_opacity(0.3)
+    assert actor(window, "post_surface").prop.opacity == pytest.approx(0.3)
+    panel.surface_field.setCurrentIndex(panel.surface_field.findData("pressure"))
+    panel.surface_field.activated.emit(panel.surface_field.currentIndex())
+    assert actor(window, "post_surface").prop.opacity == pytest.approx(0.3)      # 作り直しても保つ
+    window.viewport.set_model_opacity(1.0)
     assert "post_surface_ground" not in window.viewport.plotter.actors
     panel.surface_ground.setChecked(True)
     assert "post_surface_ground" in window.viewport.plotter.actors

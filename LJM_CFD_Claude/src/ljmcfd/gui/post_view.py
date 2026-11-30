@@ -407,7 +407,8 @@ class PostView(QObject):
         parts = [surface for surface in self.results.part_surfaces().values() if s.surface_field in surface.point_data]
         if parts:
             merged = parts[0] if len(parts) == 1 else pv.merge(parts, merge_points=False)
-            self.plotter.add_mesh(merged, name="post_surface", smooth_shading=True, **self._mapping(s.surface_field, True),
+            self.plotter.add_mesh(merged, name="post_surface", smooth_shading=True, opacity=self.viewport.model_opacity,
+                                  **self._mapping(s.surface_field, True),
                                   **self._common())
         ground = self.results.ground_surface() if s.surface_ground else None
         if ground is not None and s.surface_field in ground.point_data:

@@ -154,6 +154,10 @@ class Viewport(QWidget):
         self.model_opacity = float(np.clip(opacity, 0.05, 1.0))
         for entry in self._actors.values():
             entry["surface"].prop.opacity = self.model_opacity
+        # 表面分布 (解析結果の車体表面) も同じ不透明度にする。床下の断面や流線を車体越しに見るため
+        actor = self.plotter.actors.get("post_surface")
+        if actor is not None:
+            actor.prop.opacity = self.model_opacity
         # 半透明を正しい前後関係で描くには depth peeling が必要
         if self.model_opacity < 0.999:
             self.plotter.enable_depth_peeling(number_of_peels=6, occlusion_ratio=0.0)
