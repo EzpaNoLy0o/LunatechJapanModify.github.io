@@ -297,3 +297,65 @@ def test_stl_vehicle_from_import_to_axle_loads(qtbot, window, tmp_path):
     assert labels["front_share"].text().endswith("%")
     stored = json.loads((Path(summary["results_dir"]) / "summary.json").read_text(encoding="utf-8"))
     assert len(stored["forces"]["moment"]) == 3
+
+
+def _multi_solid_vehicle_step(tmp_path: Path) -> Path:
+    """mm 単位の STEP (1 コンパウンドに複数ソリッド): 車体、車体に食い込むアンダーパネル、地面に線で接するタイヤ 4 本。
+
+    Gmsh のブーリアン演算が苦手とする「ソリッド同士の重なり」と「接地線」を両方含む。
+    """
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.IFSelect import IFSelect_RetDone
+    from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
+
+    from ljmcfd.cad.occ_io import make_compound, silence_occ_messages
+
+    silence_occ_messages()
+    body = BRepPrimAPI_MakeBox(gp_Pnt(-600, -600, 250), 3200, 1200, 850).Shape()
+    under = BRepPrimAPI_MakeBox(gp_Pnt(-500, -500, 230), 2900, 1000, 40).Shape()     # 車体へ 20 mm 食い込む
+    wheels = [BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, side * 750 - 100, 250), gp_Dir(0, 1, 0)), 250, 200).Shape()
+              for x in (0, 2000) for side in (1, -1)]
+    path = tmp_path / "vehicle_mm.step"
+    writer = STEPControl_Writer()
+    writer.Transfer(make_compound([body, under, *wheels]), STEPControl_AsIs)
+    assert writer.Write(str(path)) == IFSelect_RetDone
+    return path
+
+
+@needs_openfoam
+@pytest.mark.gui
+def test_multi_solid_step_meshes_with_snappy(qtbot, window, tmp_path):
+    """STEP (複数ソリッド) のパーツも、メッシャーを snappyHexMesh にすればメッシュを作れる。"""
+    TIMEOUT = 120_000
+    window.import_files([str(_multi_solid_vehicle_step(tmp_path))])
+    qtbot.waitUntil(lambda: len(window.scene.parts) == 6 and not window.jobs.is_busy(), timeout=TIMEOUT)
+    panel = window.mesh_panel
+    assert not panel.uses_snappy()                                              # 自動なら B-Rep は Gmsh
+    panel.mesher_combo.setCurrentIndex(panel.mesher_combo.findData("snappy"))
+    panel.mesher_combo.activated.emit(panel.mesher_combo.currentIndex())
+    assert window.scene.mesh_settings.mesher == "snappy" and panel.uses_snappy()
+    window.tunnel_panel.speed_kmh.setValue(100.0)
+    assert window.generate_tunnel()
+    qtbot.waitUntil(lambda: window.scene.tunnel.frontal_area is not None and not window.jobs.is_busy(), timeout=TIMEOUT)
+    settings = window.scene.mesh_settings
+    settings.preset = "custom"
+    settings.surface_size = 0.1
+    window.scene.notify_mesh_settings_changed()
+    window.scene.solver_settings.n_procs = 2
+    window.scene.notify_solver_settings_changed()
+    assert window.generate_mesh()
+    qtbot.waitUntil(lambda: window._mesh_job is None, timeout=TIMEOUT * 5)
+    report = window.scene.mesh_report
+    assert report is not None and report["mesher"] == "snappyHexMesh" and report["quality"]["n_cells"] > 10000
+    assert sum(1 for p in report["patches"] if p["kind"] == "part") >= 5
+    sunk = [name for name, value in report["part_sinks"].items() if value > 0]
+    assert len(sunk) == 4                                                        # 接地しているタイヤ 4 本だけを沈める
+
+
+def test_empty_gmsh_mesh_points_to_snappy():
+    from ljmcfd.mesh.gmsh_job import empty_mesh_message
+
+    message = empty_mesh_message(["Info    : Meshing 3D...", "Error   : No elements in volume 1", "Warning : x"])
+    assert "snappyHexMesh" in message and "No elements in volume 1" in message and "Warning" not in message
+    assert "Gmsh のエラー" not in empty_mesh_message([])

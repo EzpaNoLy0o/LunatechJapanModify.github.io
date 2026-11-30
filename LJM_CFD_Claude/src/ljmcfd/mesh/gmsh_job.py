@@ -189,6 +189,20 @@ def _write_vtk(mesh: PolyMesh, cells: dict[str, np.ndarray], out_dir: Path) -> N
     surface.save(out_dir / "boundary.vtp", binary=True)
 
 
+def empty_mesh_message(log_lines) -> str:
+    """Gmsh が体積メッシュを 1 つも作れなかったときのメッセージ。Gmsh のエラー行を最大 5 行添える。"""
+    errors = [str(line) for line in (log_lines or []) if str(line).startswith("Error")]
+    message = (
+        "Gmsh で体積メッシュを作れませんでした (四面体が 0 個)。"
+        "多数のソリッドが重なる・接する、薄い隙間がある、といった複雑な車体では Gmsh が失敗することがあります。"
+        "「メッシュ」タブの「メッシャー」を「snappyHexMesh」に切り替えて、もう一度生成してください "
+        "(STEP / IGES のパーツもそのまま使えます。OpenFOAM の実行環境が必要です)。"
+    )
+    if errors:
+        message += " Gmsh のエラー: " + " / ".join(errors[-5:])
+    return message
+
+
 def resolve_mesher(args: dict) -> str:
     """使うメッシャー。設定が「自動」なら、STL (B-Rep を持たない) のパーツがあれば snappyHexMesh。"""
     requested = (args.get("settings") or {}).get("mesher", "auto")
@@ -258,6 +272,7 @@ def _generate(args: dict, ctx: JobContext, out_dir: Path, tmp_dir: Path) -> dict
     try:
         gmsh.option.setNumber("General.Terminal", 1)
         gmsh.option.setNumber("General.Verbosity", 2)
+        gmsh.logger.start()
         threads = settings.threads or (os.cpu_count() or 1)
         gmsh.option.setNumber("General.NumThreads", threads)
         gmsh.model.add("tunnel")
@@ -471,6 +486,10 @@ def _generate(args: dict, ctx: JobContext, out_dir: Path, tmp_dir: Path) -> dict
             except Exception as exc2:  # noqa: BLE001
                 raise JobError(f"メッシュ生成に失敗しました ({exc2})。メッシュサイズを見直してください。") from exc2
         mesh_seconds = time.perf_counter() - t_mesh
+        # Gmsh は表面・体積メッシュの失敗を例外にせず、ログへ出して空のメッシュを返すことがある。
+        volume_types, _, _ = gmsh.model.mesh.getElements(3)
+        if len(volume_types) == 0:
+            raise JobError(empty_mesh_message(gmsh.logger.get()))
 
         # ---------------------------------------------------------------- 7. 節点・要素の取り出し
         ctx.progress(0.70, "メッシュを取り出し中…")
