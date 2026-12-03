@@ -9,7 +9,7 @@ import numpy as np
 
 from ..core.coords import Frame, WORLD
 from .objects import SceneObject, CoordinateSystemObject, KIND_LABELS
-from .undo import Command, UndoStack
+from .undo import Command, CompositeCommand, UndoStack
 
 log = logging.getLogger(__name__)
 
@@ -165,13 +165,58 @@ class Document:
         self.undo_stack.push(_AddCmd(self, objs, label or f"{objs[0].name} を追加"))
 
     def remove(self, ids: Iterable[str], label: Optional[str] = None):
+        from .candidate import mark_stale
         ids = [i for i in ids if i in self._objects]
         if not ids:
             return
-        self.undo_stack.push(_RemoveCmd(self, ids, label or f"{len(ids)} 個のオブジェクトを削除"))
+        label = label or f"{len(ids)} 個のオブジェクトを削除"
+        scans = [i for i in ids if self._objects[i].kind in ("mesh", "points")]
+        stale_ids = self.dependents(scans, exclude=ids) if scans else []
+        if not stale_ids:
+            self.undo_stack.push(_RemoveCmd(self, ids, label))
+            return
+        before = [self._objects[i].get_state() for i in stale_ids]
+        for i in stale_ids:
+            mark_stale(self._objects[i], f"元データ『{self._objects[scans[0]].name}』が削除されました")
+        after = [self._objects[i].get_state() for i in stale_ids]
+        cmd = CompositeCommand(label, [_StateCmd(self, stale_ids, before, after, label),
+                                       _RemoveCmd(self, ids, label)])
+        self.undo_stack.push(cmd)
 
-    def modify(self, ids, fn: Callable[[SceneObject], None], label: str = "変更"):
-        """fn を各オブジェクトに適用し、前後の状態を Undo に記録する."""
+    # ---- 元データ変更時の依存要素の状態管理 --------------------------------
+    def dependents(self, scan_ids, exclude=()) -> list:
+        """scan_ids（およびそこから派生した要素）を元に作られた幾何要素の ID（推移的）."""
+        from .candidate import is_quality_tracked
+        src = set(scan_ids)
+        out = []
+        changed = True
+        while changed:
+            changed = False
+            for o in self._objects.values():
+                if o.id in src or o.id in out or o.id in exclude or not is_quality_tracked(o):
+                    continue
+                if src & set(o.meta.get("source_ids", [])) or (o.quality or {}).get("derived_from") in src:
+                    out.append(o.id)
+                    src.add(o.id)
+                    changed = True
+        return out
+
+    @staticmethod
+    def _geometry_changed(o, before, after) -> bool:
+        if o.kind not in ("mesh", "points"):
+            return False
+        ab, aa = before["arrays"], after["arrays"]
+        keys = ("V", "F") if o.kind == "mesh" else ("P",)
+        return any(ab.get(k) is not aa.get(k) for k in keys)
+
+    def modify(self, ids, fn: Callable[[SceneObject], None], label: str = "変更",
+               stale_reason: Optional[str] = None, stale_including_targets: bool = False):
+        """fn を各オブジェクトに適用し、前後の状態を Undo に記録する.
+
+        メッシュ/点群の形状が変わった場合、それを元に作られた幾何要素を「要再評価」にする
+        （同じ操作で一緒に動かした要素は除く。stale_including_targets=True ならそれも対象: スケール補正等）。
+        """
+        from .candidate import mark_stale
         if isinstance(ids, str):
             ids = [ids]
         ids = [i for i in ids if i in self._objects]
@@ -186,6 +231,25 @@ class Document:
                 self._objects[i].set_state(st)
             raise
         after = [self._objects[i].get_state() for i in ids]
+        changed_scans = [i for i, b, a in zip(ids, before, after) if self._geometry_changed(self._objects[i], b, a)]
+        stale_ids = []
+        if changed_scans:
+            excl = () if stale_including_targets else ids
+            stale_ids = self.dependents(changed_scans, exclude=excl)
+        if stale_ids:
+            reason = stale_reason or f"元データ『{self._objects[changed_scans[0]].name}』が変更されました（{label}）"
+            idx = {i: k for k, i in enumerate(ids)}
+            for sid in stale_ids:
+                o = self._objects[sid]
+                if sid in idx:  # 同じ操作の対象（スケール補正など）: 変更後の状態に要再評価を付ける
+                    mark_stale(o, reason)
+                    after[idx[sid]] = o.get_state()
+                else:
+                    before.append(o.get_state())
+                    mark_stale(o, reason)
+                    after.append(o.get_state())
+                    ids = ids + [sid]
+                    idx[sid] = len(ids) - 1
         self.undo_stack.push(_StateCmd(self, ids, before, after, label), execute=False)
         self._emit("changed", ids)
 
@@ -203,7 +267,9 @@ class Document:
         self.modify(ids, lambda o: o.apply_transform(T), label)
 
     def scale(self, ids, s: float, center=(0, 0, 0), label: str = "スケール補正"):
-        self.modify(ids, lambda o: o.apply_scale(s, center), label)
+        self.modify(ids, lambda o: o.apply_scale(s, center), label,
+                    stale_reason=f"スケール補正（×{s:.6g}）により測定結果が変わった可能性があります",
+                    stale_including_targets=True)
 
     def set_visible(self, oid: str, visible: bool):
         o = self.get(oid)

@@ -65,6 +65,15 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         d2.setWidget(self.props)
         d2.setMinimumWidth(380)
         self.addDockWidget(QtCore.Qt.RightDockWidgetArea, d2)
+        # ---- 右: フィット結果確認（正式登録前の候補） ----
+        from .fit_review import FitReviewPanel
+        self.review_panel = FitReviewPanel()
+        self.review_dock = QtWidgets.QDockWidget("フィット結果確認", self)
+        self.review_dock.setObjectName("dock_review")
+        self.review_dock.setWidget(self.review_panel)
+        self.addDockWidget(QtCore.Qt.RightDockWidgetArea, self.review_dock)
+        self.tabifyDockWidget(d2, self.review_dock)
+        d2.raise_()
         # ---- 下: ログ ----
         self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -90,6 +99,13 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         self.tree.requestActivateCS.connect(self.cmd_activate_cs_id)
         self.tree.requestZoom.connect(self.zoom_to)
         self.tree.requestColor.connect(self.change_color)
+        rp = self.review_panel
+        rp.adoptRequested.connect(lambda: self._safe(self.on_review_adopt))
+        rp.provisionalRequested.connect(lambda: self._safe(self.on_review_provisional))
+        rp.reselectRequested.connect(lambda: self._safe(self.on_review_reselect))
+        rp.refitRequested.connect(lambda: self._safe(self.on_review_refit))
+        rp.cancelRequested.connect(lambda: self._safe(self.on_review_cancel))
+        rp.detailsRequested.connect(lambda: self._safe(self.on_review_details))
         self.viewer.selectionChanged.connect(self._update_status)
         self.viewer.statusMessage.connect(self.set_guide)
         self.runner.started.connect(self._task_started)
@@ -378,11 +394,11 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         ("位置合わせ", ["cs_activate", "cs_world", None, "cs_3pt", "cs_plane_axis", "cs_321", "cs_axis_point", "cs_numeric", None,
                    "move_to_origin", "align_to_cs", None, "reg_points", "reg_icp", "reg_eval"]),
         ("形状認識", ["fit_plane", "fit_cylinder", "fit_sphere", "fit_circle", None, "hole_cyl", "hole_section", "hole_auto", None,
-                  "pt_create", "pt_3planes", "axis_feature", "axis_2pt", "axis_2planes", None, "fit_options"]),
+                  "pt_create", "pt_3planes", "axis_feature", "axis_2pt", "axis_2planes", None, "fit_options", "quality_settings"]),
         ("CAD再構築", ["sec_axis", "sec_plane", "sec_series", "sec_sketch", "sec_spline", None, "cad_features", "cad_extrude",
                     "cad_revolve", "cad_loft", "cad_bspline", "cad_boolean", None, "cad_deviation", "feat_deviation"]),
         ("エクスポート", ["exp_step", "exp_dxf", "exp_csv", "exp_csv_meas", "exp_dist", "exp_json", "exp_mesh", "exp_points_dxf"]),
-        ("設定", ["settings", None, "shortcuts", "log_folder", "licenses", "about"]),
+        ("設定", ["settings", "quality_settings", None, "shortcuts", "log_folder", "licenses", "about"]),
     ]
 
     RIBBON = {
@@ -398,11 +414,11 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         "位置合わせ": ["cs_3pt", "cs_plane_axis", "cs_321", "cs_numeric", "cs_activate", "cs_world", "|", "move_to_origin", "align_to_cs", "|",
                   "reg_points", "reg_icp", "reg_eval"],
         "形状認識": ["tool_smart", "tool_rect", "|", "fit_plane", "fit_cylinder", "fit_sphere", "fit_circle", "|", "hole_cyl",
-                 "hole_section", "hole_auto", "|", "pt_create", "axis_feature", "fit_options"],
+                 "hole_section", "hole_auto", "|", "pt_create", "axis_feature", "fit_options", "quality_settings"],
         "CAD再構築": ["sec_axis", "sec_series", "sec_plane", "sec_sketch", "|", "cad_features", "cad_extrude", "cad_revolve",
                    "cad_loft", "cad_bspline", "cad_boolean", "|", "cad_deviation"],
         "エクスポート": ["exp_step", "exp_dxf", "exp_csv", "exp_csv_meas", "exp_json", "exp_mesh"],
-        "設定": ["settings", "shortcuts", "licenses", "about"],
+        "設定": ["settings", "quality_settings", "shortcuts", "licenses", "about"],
     }
 
     def _build_menus_and_ribbon(self):
@@ -534,6 +550,7 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
             self.doc.listeners.remove(self._doc_event)
         except ValueError:
             pass
+        self.discard_candidate(render=False)
         self.doc = doc
         doc.undo_stack.listeners.append(self._update_undo)
         doc.listeners.append(self._doc_event)

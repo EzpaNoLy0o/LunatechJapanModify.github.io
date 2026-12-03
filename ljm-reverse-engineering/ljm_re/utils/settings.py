@@ -11,6 +11,11 @@ from .paths import config_dir
 log = logging.getLogger(__name__)
 
 
+def _default_quality() -> dict:
+    from ..core.quality import QualityThresholds
+    return QualityThresholds().to_dict()
+
+
 @dataclass
 class AppSettings:
     # 表示
@@ -45,6 +50,8 @@ class AppSettings:
     tess_deflection_mm: float = 0.05
     deviation_tol_mm: float = 0.1
     step_schema: str = "AP214IS"
+    # フィッティング品質判定（QualityThresholds の値）
+    quality: dict = field(default_factory=lambda: _default_quality())
     # その他
     recent_files: list = field(default_factory=list)
     last_dir: str = ""
@@ -65,6 +72,9 @@ class AppSettings:
                     default = getattr(s, k)
                     if isinstance(default, tuple):
                         v = tuple(v)
+                    if k == "quality":  # 新しい項目は既定値で補う
+                        from ..core.quality import QualityThresholds
+                        v = QualityThresholds.from_dict(v).to_dict()
                     setattr(s, k, v)
         except FileNotFoundError:
             pass

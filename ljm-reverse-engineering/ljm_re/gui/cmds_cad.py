@@ -221,11 +221,36 @@ class CadCommands:
             log.warning("%s: BRepCheck で無効な形状と判定されました", o.name)
         return o
 
+    def _usage(self, f):
+        from ..model.candidate import QualityRejectedError, cad_usage_class
+        try:
+            return cad_usage_class(f)
+        except QualityRejectedError:
+            return "reject"
+
+    def _quality_gate(self, feats, what):
+        """不適切な要素を除外し、暫定・要確認・未評価・要再評価の要素は確認のうえ使用する."""
+        from ..model.candidate import USAGE_LABELS
+        rej = [f for f in feats if self._usage(f) == "reject"]
+        if rej:
+            self.warn(what, "品質判定が『不適切』の要素は使用できません:\n" + "\n".join("・" + f.name for f in rej))
+        feats = [f for f in feats if f not in rej]
+        bad = [(f, self._usage(f)) for f in feats if self._usage(f) != "ok"]
+        if bad:
+            lines = "\n".join(f"・{f.name}: {USAGE_LABELS[c]}" for f, c in bad)
+            if not self.confirm(what, f"次の要素は正式採用（正常）ではありません:\n{lines}\n\n"
+                                      "作成する形状は『設計検討用』として扱われ、製作用 STEP には出力できません。続行しますか？"):
+                return []
+        return feats
+
     def cmd_cad_from_features(self):
         from ..cad import reconstruct as rc
         feats = self.selected_objects(("plane", "cylinder", "hole", "sphere", "axis"))
         if not feats:
             self.warn("要素を選択", "ツリーで平面・円筒・穴・球・軸を選択してください。")
+            return
+        feats = self._quality_gate(feats, "CAD 形状の作成")
+        if not feats:
             return
         fields = []
         if any(f.kind == "cylinder" for f in feats):
@@ -252,6 +277,7 @@ class CadCommands:
                     s, r = rc.sphere_to_solid(f)
                 else:
                     s, r = rc.axis_to_edge(f)
+                r["quality_class"] = self._usage(f)
                 objs.append(self._add_cad(s, r, f"CAD_{f.name}", [f.id]))
             except Exception as e:  # noqa: BLE001
                 self.warn("CAD 形状作成", f"{f.name}: {e}")
@@ -297,6 +323,8 @@ class CadCommands:
         s = secs[0]
         ax = self.selected_objects(AXIS_KINDS)
         if ax:
+            if not self._quality_gate(ax[:1], "回転体"):
+                return
             ap, ad, _ = axis_of(ax[0])
             axname = ax[0].name
         else:
@@ -530,9 +558,39 @@ class CadCommands:
             ("holes", f"穴中心を円エッジとして含める（{len(holes)}）", "bool", False, None),
             ("datum", "基準点・穴中心・軸を CSV/JSON でも出力", "bool", True, None),
             ("schema", "スキーマ", "choice", self.settings.step_schema, [("AP214IS", "AP214"), ("AP242DIS", "AP242")]),
-        ], "STEP には再構築した幾何形状（B-Rep）のみを出力します。出力後に再読込して形状と寸法を検証します。")
-        if not v or not self._check_critical():
+            ("purpose", "用途", "choice", "design", [("design", "設計検討用（暫定形状を含んでもよい）"),
+                                                    ("production", "製作用（正式採用・実測確認済みのみ）")]),
+        ], "STEP には再構築した幾何形状（B-Rep）のみを出力します。出力後に再読込して形状と寸法を検証します。\n"
+           "品質判定と採用状態は同名の *_quality.json に出力します（STEP には保持されないため）。")
+        if not v:
             return
+        from ..model.candidate import USAGE_LABELS, cad_quality_class
+        classes = {c.id: cad_quality_class(self.doc, c) for c in cads}
+        feat_used = (axes if v["axes"] else []) + (holes if v["holes"] else [])
+        for f in feat_used:
+            classes[f.id] = self._usage(f)
+        rejected = [k for k, c in classes.items() if c == "reject"]
+        if rejected:
+            self.warn("STEP 出力", "品質判定が『不適切』の要素に由来する形状は出力できません:\n"
+                      + "\n".join("・" + self.doc.get(k).name for k in rejected))
+            return
+        nonok = [(self.doc.get(k).name, c) for k, c in classes.items() if c != "ok"]
+        from ..io.export_csv import unverified_critical
+        crit = unverified_critical(self.doc)
+        if v["purpose"] == "production":
+            problems = [f"・{n}: {USAGE_LABELS[c]}" for n, c in nonok] + [f"・{o.name}: 安全上重要・実測未確認" for o in crit]
+            if problems:
+                self.warn("製作用として出力できません", "製作用の STEP には、正式採用（正常）で、安全上重要な要素が"
+                          "実測確認済みのものだけを出力できます。次の項目を解決するか、用途を『設計検討用』にしてください:\n"
+                          + "\n".join(problems[:30]))
+                return
+        else:
+            if nonok and not self.confirm("設計検討用の出力", "次の形状は正式採用（正常）でない要素に由来します:\n"
+                                         + "\n".join(f"・{n}: {USAGE_LABELS[c]}" for n, c in nonok[:30])
+                                         + "\n\n設計検討用として出力しますか？（製作には使用しないでください）"):
+                return
+            if not self._check_critical():
+                return
         p = self.ask_save("STEP 出力", "STEP (*.step *.stp)", "reconstruction.step")
         if not p:
             return
@@ -557,8 +615,13 @@ class CadCommands:
             progress.report(0.6, "STEP 再読込検証中")
             return occ.verify_step(p, [s for s, _ in items])
 
+        purpose = v["purpose"]
+
         def done(rep):
             extra = ""
+            qpath = os.path.splitext(p)[0] + "_quality.json"
+            self._export_quality_json(qpath, purpose, classes, rep)
+            extra += f"\n品質情報: {os.path.basename(qpath)}（用途: {'製作用' if purpose == 'production' else '設計検討用'}）"
             if v["datum"]:
                 base = os.path.splitext(p)[0]
                 from ..io.export_csv import export_features_csv
@@ -575,6 +638,30 @@ class CadCommands:
             log.info("STEP 出力 %s 検証=%s %s", p, ok, rep["issues"])
             ReportDialog("STEP 出力・検証", text, self).exec()
         self.run("STEP 出力", work, on_done=done)
+
+    def _export_quality_json(self, path, purpose, classes, verify_report):
+        """STEP に付随する品質情報（用途・各形状の由来要素の判定・採用状態・実測確認）."""
+        from ..model.candidate import USAGE_LABELS, quality_state
+        import datetime as _dt
+        items = []
+        for oid, cls in classes.items():
+            o = self.doc.get(oid)
+            srcs = []
+            for sid in list(o.meta.get("source_ids", [])) + [o.recipe.get("source")] if o.kind == "cad" else [oid]:
+                f = self.doc.get(sid) if sid else None
+                if f is not None and hasattr(f, "quality"):
+                    st = quality_state(f)
+                    srcs.append({"name": f.name, "kind": f.kind, "quality": st["label"], "adoption": st["adoption"],
+                                 "stale": st["stale"], "reason": (f.quality or {}).get("reason", ""),
+                                 "critical": f.critical, "verified": f.verified, "verified_note": f.verified_note})
+            items.append({"name": o.name, "kind": o.kind, "usage_class": cls, "usage_label": USAGE_LABELS[cls],
+                          "sources": srcs})
+        out = {"purpose": purpose, "purpose_label": "製作用" if purpose == "production" else "設計検討用",
+               "exported_at": _dt.datetime.now().isoformat(timespec="seconds"),
+               "step_verification_ok": bool(verify_report.get("ok")), "items": items,
+               "note": "品質判定はフィッティング計算上の判定であり、測定器の精度保証ではありません。"}
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, ensure_ascii=False, indent=2)
 
     def _export_datum_json(self, path):
         f = self.doc.active_frame

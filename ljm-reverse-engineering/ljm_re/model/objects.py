@@ -510,16 +510,54 @@ class FeatureObject(SceneObject):
     def _init_defaults(self):
         self.stats = None          # FitStats.to_dict()
         self.warnings = []
+        # 品質判定と採用状態（None = 未評価。旧プロジェクトの要素も未評価として扱う）
+        # {"report": QualityReport.to_dict() | None, "adoption": "adopted"|"provisional"|"derived"|None,
+        #  "reason": str, "adopted_at": str, "stale": bool, "stale_reason": str, "selection": dict}
+        self.quality = None
 
     def _base_data(self):
-        return {"stats": self.stats, "warnings": self.warnings}
+        return {"stats": self.stats, "warnings": self.warnings, "quality": self.quality}
 
     def _load_base(self, d):
         self.stats = d.get("stats")
         self.warnings = d.get("warnings", [])
+        self.quality = d.get("quality")
+
+    def quality_props(self):
+        from .candidate import quality_state, ADOPTION_LABELS
+        from ..core.quality import QualityReport
+        st = quality_state(self)
+        g = "品質判定"
+        props = [Prop("q_status", "品質判定", st["label"], "info", group=g)]
+        props.append(Prop("q_adoption", "採用状態", ADOPTION_LABELS.get(st["adoption"], "—"), "info", group=g))
+        q = self.quality or {}
+        if q.get("reason"):
+            props.append(Prop("q_reason", "暫定採用の理由", q["reason"], "info", group=g))
+        if st["stale"]:
+            props.append(Prop("q_stale", "⚠ 要再評価", q.get("stale_reason", ""), "info", group=g))
+        rep = QualityReport.from_dict(q.get("report"))
+        if rep is not None:
+            m = rep.metrics
+            for key, lab, unit in (("effective_samples", "有効な独立サンプル数", ""), ("p95", "残差 95%", "mm"),
+                                   ("rms_all", "選択全体の RMS 残差", "mm"), ("inlier_ratio", "インライア率（評価）", ""),
+                                   ("bin_coverage_deg", "点が存在する角度", "deg"), ("axial_length", "軸方向の有効長さ", "mm"),
+                                   ("projected_width", "軸直交方向の選択幅", "mm"), ("diameter_ratio", "直径 / 選択幅", ""),
+                                   ("plane_improvement", "平面残差 / 曲面残差", ""), ("sigma_d", "直径の推定不確かさ (1σ, 評価)", "mm"),
+                                   ("sigma_axis_deg", "軸方向の推定不確かさ (1σ, 評価)", "deg")):
+                if key in m:
+                    v = m[key]
+                    props.append(Prop("qm_" + key, lab, "評価不能" if v is None else v,
+                                      "float" if isinstance(v, (int, float)) and unit else "info", unit=unit, group=g))
+            for i, iss in enumerate(rep.issues):
+                props.append(Prop(f"q_issue{i}", "判定理由", iss.message, "info", group=g))
+            for i, sug in enumerate(rep.suggestions()):
+                props.append(Prop(f"q_sug{i}", "推奨", sug, "info", group=g))
+            props.append(Prop("q_ver", "判定アルゴリズム", f"v{rep.version} / {rep.evaluated_at}", "info", group=g))
+        return props
 
     def warning_props(self):
-        return [Prop(f"warn{i}", "⚠ 警告", w, "info", group="警告") for i, w in enumerate(self.warnings)]
+        return self.quality_props() + \
+            [Prop(f"warn{i}", "⚠ 警告", w, "info", group="警告") for i, w in enumerate(self.warnings)]
 
 
 class CoordinateSystemObject(SceneObject):

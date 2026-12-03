@@ -310,6 +310,7 @@ class Viewer3D(QtWidgets.QWidget):
         self._band_actor = None
         self._aux_actors = {"grid": [], "axes": [], "normals": [], "scalarbar": []}
         self._first_fit = True
+        self._cand_actors = []
         if settings.parallel_projection:
             self.plotter.enable_parallel_projection()
         doc.listeners.append(self.on_doc_event)
@@ -1038,7 +1039,16 @@ class Viewer3D(QtWidgets.QWidget):
                 if zb is not None and mask.any():
                     # 面の可視判定は重心で行う（穴越しに頂点だけ見える裏面を除外するため）
                     idx = np.nonzero(mask)[0]
-                    mask[idx[~visible(o.topology.centroids[idx])]] = False
+                    cen = o.topology.centroids[idx]
+                    # 裏向きの面（カメラから見て法線が奥を向く面）は前面ではない。
+                    # 深度の不連続（穴の縁など）付近で深度判定だけでは誤判定するのを防ぐ。
+                    view = cdir[None, :] if cam.GetParallelProjection() else (cen - cpos)
+                    facing = np.sum(o.topology.face_normals[idx] * view, axis=1) < 0
+                    mask[idx[~facing]] = False
+                    keep = mask[idx]
+                    if keep.any():
+                        sub = idx[keep]
+                        mask[sub[~visible(o.topology.centroids[sub])]] = False
             else:
                 mask = m
                 if zb is not None and mask.any():
@@ -1215,6 +1225,134 @@ class Viewer3D(QtWidgets.QWidget):
             self.toolChanged.emit(type(tool).__name__)
         else:
             self.toolChanged.emit("")
+
+    # ------------------------------------------------------------------
+    # フィット候補のプレビュー（正式登録前）
+    # ------------------------------------------------------------------
+    def clear_candidate(self, render=True):
+        for a in getattr(self, "_cand_actors", []):
+            try:
+                self.plotter.remove_actor(a, render=False)
+            except Exception:
+                pass
+        self._cand_actors = []
+        try:
+            self.plotter.remove_scalar_bar("Residual [mm]")
+        except Exception:
+            pass
+        if render:
+            self.render()
+
+    def _cand_add(self, mesh, name, **kw):
+        kw.setdefault("reset_camera", False)
+        kw.setdefault("render", False)
+        kw.setdefault("pickable", False)
+        a = self.plotter.add_mesh(mesh, name=f"__cand_{name}", **kw)
+        self._cand_actors.append(a)
+        return a
+
+    def show_candidate(self, cand, max_points: int = 150000):
+        """候補形状・軸・円周カバー範囲・インライア/アウトライア点・残差を重ねて表示する.
+
+        過大な候補でもカメラは動かさず、表示範囲は選択点の周辺に制限する（計算値は変更しない）。
+        """
+        from ..core.geometry import orthonormal_basis
+        from ..core.quality import STATUS_COLORS
+        self.clear_candidate(render=False)
+        if cand is None:
+            self.render()
+            return
+        col = STATUS_COLORS.get(cand.status, "#9aa0a6")
+        P = cand.points
+        if P is not None and cand.residuals is not None and len(P):
+            idx = np.arange(len(P))
+            if len(idx) > max_points:
+                idx = np.sort(np.random.default_rng(0).choice(len(P), max_points, replace=False))
+            inl = cand.inlier_mask[idx] if cand.inlier_mask is not None else np.ones(len(idx), bool)
+            tol = float(cand.report.metrics.get("inlier_tol") or 0.3)
+            if inl.any():
+                pd = pv.PolyData(P[idx][inl])
+                pd.point_data["residual"] = np.clip(cand.residuals[idx][inl], -tol, tol)
+                self._cand_add(pd, "inl", scalars="residual", cmap="coolwarm", clim=[-tol, tol], point_size=5,
+                               render_points_as_spheres=True, show_scalar_bar=True,
+                               scalar_bar_args={"title": "Residual [mm]", "vertical": True, "position_x": 0.84,
+                                                "position_y": 0.15, "height": 0.6, "width": 0.07,
+                                                "title_font_size": 14, "label_font_size": 12,
+                                                "fmt": "%.3f", "color": "white"})
+            if (~inl).any():
+                self._cand_add(pv.PolyData(P[idx][~inl]), "out", color=(1.0, 0.15, 0.15), point_size=6,
+                               render_points_as_spheres=True)
+        f = cand.feature
+        m = cand.report.metrics
+        if f is None:
+            self.render()
+            return
+        kind = f.kind
+        # 表示範囲の制限: 選択点の外形の数倍まで
+        ext = float(np.linalg.norm(np.ptp(P, axis=0))) if P is not None and len(P) else 100.0
+        if kind == "cylinder" or (kind == "hole" and cand.kind == "hole_cyl"):
+            if kind == "cylinder":
+                c, a, R = f.axis_point, f.axis_dir, f.radius
+                t0, t1 = f.t_range
+            else:
+                c, a, R = f.center, f.axis, f.diameter / 2
+                d = f.depth or f.diameter
+                t0, t1 = -d, 0.0
+            u, v = orthonormal_basis(a)
+            ratio = m.get("diameter_ratio") or 1.0
+            if P is not None and len(P) and cand.inlier_mask is not None and cand.inlier_mask.any():
+                w = P[cand.inlier_mask] - c
+                ang = np.arctan2(w @ v, w @ u)
+                from ..core.geometry import angular_range
+                start, span = angular_range(ang)
+            else:
+                start, span = 0.0, 2 * np.pi
+            limited = ratio > 4.0 or R > 3 * ext
+            if limited:  # 過大な候補は観測範囲の周辺の曲面パッチだけを表示
+                a0, a1 = start - 0.15 * span, start + 1.15 * span
+            else:
+                a0, a1 = 0.0, 2 * np.pi
+            th = np.linspace(a0, a1, 64)
+            tt = np.linspace(t0, t1, 8)
+            T, TT = np.meshgrid(th, tt, indexing="ij")
+            pts = (c[None, None, :] + R * (np.cos(T)[..., None] * u + np.sin(T)[..., None] * v)
+                   + TT[..., None] * a)
+            grid = pv.StructuredGrid(pts[..., 0], pts[..., 1], pts[..., 2])
+            self._cand_add(grid, "shape", color=col, opacity=0.35, smooth_shading=True)
+            L = max(t1 - t0, 1.0)
+            self._cand_add(lines_polydata([[c + (t0 - 0.2 * L) * a, c + (t1 + 0.2 * L) * a]]), "axis",
+                           color=col, line_width=3)
+            tm = 0.5 * (t0 + t1)
+            arc_t = np.linspace(start, start + span, 96)
+            arc = c + tm * a + R * 1.01 * (np.outer(np.cos(arc_t), u) + np.outer(np.sin(arc_t), v))
+            self._cand_add(lines_polydata([arc]), "cover", color=(1.0, 1.0, 1.0), line_width=5)
+        elif kind == "hole":  # 円
+            from ..core.fitting.circle import circle_points_3d
+            R = f.diameter / 2
+            if R > 3 * ext:
+                u, v = orthonormal_basis(f.axis)
+                w = P[cand.inlier_mask] - f.center if P is not None else np.zeros((1, 3))
+                ang = np.arctan2(w @ v, w @ u)
+                th = np.linspace(ang.min(), ang.max(), 64)
+                circ = f.center + R * (np.outer(np.cos(th), u) + np.outer(np.sin(th), v))
+                closed = [False]
+            else:
+                circ = circle_points_3d(f.center, f.axis, R, 128)
+                closed = [True]
+            self._cand_add(lines_polydata([circ], closed), "circle", color=col, line_width=4)
+            self._cand_add(pv.PolyData(f.center[None]), "center", color=col, point_size=12,
+                           render_points_as_spheres=True)
+        elif kind == "plane":
+            c4 = f.corners()
+            self._cand_add(pv.PolyData(c4, np.array([4, 0, 1, 2, 3])), "shape", color=col, opacity=0.4)
+            size = float(np.max(f.extent[1] - f.extent[0])) or 10.0
+            self._cand_add(pv.Arrow(start=f.center(), direction=f.normal, scale=0.25 * size), "n", color=col)
+        elif kind == "sphere":
+            if f.radius < 3 * ext:
+                self._cand_add(pv.Sphere(radius=f.radius, center=f.center), "shape", color=col, opacity=0.35)
+            self._cand_add(pv.PolyData(f.center[None]), "center", color=col, point_size=12,
+                           render_points_as_spheres=True)
+        self.render()
 
     def screenshot(self, path):
         self.render()

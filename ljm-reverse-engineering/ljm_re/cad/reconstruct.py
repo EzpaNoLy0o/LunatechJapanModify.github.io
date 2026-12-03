@@ -21,7 +21,14 @@ log = logging.getLogger(__name__)
 # 幾何要素 → B-Rep
 # ---------------------------------------------------------------------------
 
+def _guard(feature) -> str:
+    """品質判定が『不適切』の要素は CAD 生成の入力にできない（内部処理での制限）."""
+    from ..model.candidate import cad_usage_class
+    return cad_usage_class(feature)
+
+
 def plane_to_face(plane, margin: float = 0.0):
+    _guard(plane)
     ext = np.asarray(plane.extent, float).copy()
     ext[0] -= margin
     ext[1] += margin
@@ -31,6 +38,7 @@ def plane_to_face(plane, margin: float = 0.0):
 
 def cylinder_to_shape(cyl, mode: str = "face", extend: float = 0.0):
     """mode='face': 円筒面（360°）/ 'partial': スキャン範囲の部分円筒面 / 'solid': 円柱ソリッド."""
+    _guard(cyl)
     t0, t1 = cyl.t_range[0] - extend, cyl.t_range[1] + extend
     if mode == "solid":
         s = occ.make_cylinder_solid(cyl.axis_point, cyl.axis_dir, cyl.radius, t0, t1)
@@ -49,6 +57,7 @@ def cylinder_to_shape(cyl, mode: str = "face", extend: float = 0.0):
 
 def hole_to_shape(hole, mode: str = "edge", depth: Optional[float] = None):
     """mode='edge': 円形エッジ / 'cylinder': 穴の円柱（カット用ソリッド）."""
+    _guard(hole)
     if mode == "cylinder":
         d = depth or hole.depth or hole.diameter
         s = occ.make_cylinder_solid(hole.center, hole.axis, hole.diameter / 2, -float(d), 0.0)
@@ -58,10 +67,12 @@ def hole_to_shape(hole, mode: str = "edge", depth: Optional[float] = None):
 
 
 def sphere_to_solid(sph):
+    _guard(sph)
     return occ.make_sphere_solid(sph.center, sph.radius), {"type": "sphere", "source": sph.id}
 
 
 def axis_to_edge(ax):
+    _guard(ax)
     a, b = ax.end_points()
     return occ.make_line_edge(a, b), {"type": "axis_edge", "source": ax.id}
 

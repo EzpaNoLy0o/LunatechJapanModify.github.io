@@ -116,7 +116,9 @@ def hole_from_section(V, F, plane_origin, plane_normal, pick_point=None, depth: 
                       rms=cf.stats.rms, max_abs=cf.stats.max_abs, n_points=cf.stats.n_used,
                       coverage_deg=cf.coverage_deg, sigma_diameter=2 * cf.sigma_radius,
                       sigma_center=cf.sigma_center, warnings=list(cf.warnings),
-                      extra={"section_depth": depth, "loop_closed": pl.closed})
+                      extra={"section_depth": depth, "loop_closed": pl.closed,
+                             "loop_points": pl.points, "section_center": c3 - depth * n,
+                             "fit_threshold": cf.stats.threshold})
 
 
 def detect_holes_on_plane(V, F, plane_origin, plane_normal, depth: float = 0.5,
@@ -155,7 +157,8 @@ def detect_holes_on_plane(V, F, plane_origin, plane_normal, depth: float = 0.5,
                                 n_points=cf.stats.n_used, coverage_deg=cf.coverage_deg,
                                 sigma_diameter=2 * cf.sigma_radius, sigma_center=cf.sigma_center,
                                 warnings=list(cf.warnings),
-                                extra={"section_depth": depth, "loop_closed": pl.closed}))
+                                extra={"section_depth": depth, "loop_closed": pl.closed,
+                                       "loop_points": pl.points, "section_center": c3 - depth * n}))
     # 同心の重複（面取り等）を除去: 中心がほぼ同じなら小さい方を残す
     holes.sort(key=lambda h: h.diameter)
     uniq = []

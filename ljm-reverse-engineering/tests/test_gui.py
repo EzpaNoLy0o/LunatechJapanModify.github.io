@@ -71,6 +71,9 @@ def win(app, monkeypatch, tmp_path):
     from ljm_re.utils.settings import AppSettings
     monkeypatch.setattr(AppSettings, "save", lambda self: None)
     s = AppSettings()
+    # v0.2.0 からの既存テストは「正常なフィットは即登録」の流れを前提にしているため、
+    # 設定『正常時の確認画面を省略』を使う（要確認・不適切は省略されない）。確認パネルは専用テストで検証する。
+    s.quality["show_panel_when_ok"] = False
     w = MainWindow(s)
     w.resize(1400, 900)
     w.show()
@@ -328,3 +331,219 @@ def test_move_to_origin(win, monkeypatch, jp_dir, app):
     lo, hi = m.V.min(0), m.V.max(0)
     assert abs(lo[2]) < 1e-9 and np.allclose(((lo + hi) / 2)[:2], 0, atol=1e-9)
     assert not bot.errors
+
+
+# ======================================================================
+# v0.2.1 フィッティング品質判定・採用管理（TEST-12, 13, 15, 17, 19 の GUI 部分）
+# ======================================================================
+
+def _wait_cand(win):
+    assert win.runner.wait(60000)
+    return win.pending
+
+
+def test_13_review_panel_adopt_reject_cancel(win, monkeypatch, jp_dir, app):
+    from ljm_re.core.quality import STATUS_OK, STATUS_REJECT, STATUS_REVIEW
+    from ljm_re.model.candidate import ADOPT, quality_state
+    from ljm_re.gui.viewer import SmartSelectTool
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    win.settings.quality["show_panel_when_ok"] = True
+    rp = win.review_panel
+    n0 = len(win.doc)
+    # 正常 → 採用ボタンのみ有効 → 採用
+    P, N = S.partial_cylinder_points(50, 60, 360, 4000, 0.03, seed=1)
+    win._fit_kind("cylinder", P, N, [])
+    c = _wait_cand(win)
+    assert c.status == STATUS_OK and len(win.doc) == n0          # 確認前は登録しない
+    assert rp.b_adopt.isEnabled() and not rp.b_prov.isEnabled()
+    assert len(win.viewer._cand_actors) > 0                       # 3D プレビュー
+    assert "正常" in rp.badge.text()
+    rp.b_detail.click()
+    rp.b_adopt.click()
+    assert len(win.doc) == n0 + 1 and win.pending is None and not win.viewer._cand_actors
+    f_ok = win.doc.objects("cylinder")[-1]
+    assert quality_state(f_ok)["adoption"] == ADOPT
+    # 要確認 → 採用は無効、暫定採用は理由が必要
+    P, N = S.partial_cylinder_points(50, 60, 45, 3000, 0.03, seed=2)
+    win._fit_kind("cylinder", P, N, [])
+    c = _wait_cand(win)
+    assert c.status == STATUS_REVIEW
+    assert not rp.b_adopt.isEnabled() and rp.b_prov.isEnabled()
+    win.adopt_pending(ADOPT)                                       # 内部処理でも拒否される
+    assert len(win.doc) == n0 + 1 and bot.warnings
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getMultiLineText", staticmethod(lambda *a, **k: ("", True)))
+    rp.b_prov.click()                                              # 理由なし → 採用しない
+    assert len(win.doc) == n0 + 1
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getMultiLineText",
+                        staticmethod(lambda *a, **k: ("円周45°のみ。後で実測確認", True)))
+    rp.b_prov.click()
+    assert len(win.doc) == n0 + 2
+    f_rev = win.doc.objects("cylinder")[-1]
+    assert quality_state(f_rev)["label"] == "要確認（暫定採用）"
+    # 不適切（平面に円筒フィット）→ 採用・暫定採用とも無効、内部でも拒否
+    p = S.plane_points(4000, 80, 0.05, seed=5)
+    win._fit_kind("cylinder", p, np.tile([0, 0, 1.0], (len(p), 1)), [])
+    c = _wait_cand(win)
+    assert c.status == STATUS_REJECT and "不適切" in rp.badge.text()
+    assert not rp.b_adopt.isEnabled() and not rp.b_prov.isEnabled()
+    win.adopt_pending(ADOPT)
+    win.adopt_pending("provisional", "強制")
+    assert len(win.doc) == n0 + 2
+    # キャンセル → 要素数は変わらない
+    rp.b_cancel.click()
+    assert win.pending is None and len(win.doc) == n0 + 2 and not win.viewer._cand_actors
+    # 再選択 → 候補を破棄してスマート選択ツールへ
+    win._fit_kind("cylinder", P, N, [])
+    _wait_cand(win)
+    rp.b_resel.click()
+    assert win.pending is None and isinstance(win.viewer.tool, SmartSelectTool)
+    win.viewer.set_tool(None)
+    # 再フィット: 予想直径範囲を指定 → 範囲外は不適切
+    P, N = S.partial_cylinder_points(50, 60, 360, 4000, 0.03, seed=1)
+    win._fit_kind("cylinder", P, N, [])
+    _wait_cand(win)
+    from ljm_re.gui import dialogs
+    monkeypatch.setattr(dialogs.ParamDialog, "ask", staticmethod(
+        lambda parent, title, fields, description="": {"fit_threshold_mm": 0.0, "expected_d_min_mm": 60.0,
+                                                       "expected_d_max_mm": 80.0}))
+    rp.b_refit.click()
+    c = _wait_cand(win)
+    assert c.status == STATUS_REJECT and any(i.code == "EXPECTED_D" for i in c.report.issues)
+    rp.b_cancel.click()
+    assert len(win.doc) == n0 + 2
+    # ツリー表示: 判定ラベル
+    assert win.tree.items[f_rev.id].text(1).startswith("[要確認（暫定採用）]")
+    assert not bot.errors, bot.errors
+
+
+def test_15_undo_redo_after_adoption(win, monkeypatch, jp_dir, app):
+    from ljm_re.model.candidate import quality_state
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    win.settings.quality["show_panel_when_ok"] = True
+    P, N = S.partial_cylinder_points(50, 60, 360, 4000, 0.03, seed=1)
+    win._fit_kind("cylinder", P, N, [])
+    _wait_cand(win)
+    win.review_panel.b_adopt.click()
+    f = win.doc.objects("cylinder")[-1]
+    q = dict(f.quality)
+    win.cmd_undo()
+    assert f.id not in win.doc
+    win.cmd_redo()
+    assert win.doc.get(f.id) is f and f.quality["report"] == q["report"]
+    assert quality_state(f)["adoption"] == "adopted"
+    assert not bot.errors
+
+
+def test_12_artificial_faces_excluded_from_fit_and_quality(win, monkeypatch, jp_dir, app):
+    from ljm_re.core.mesh_ops import FLAG_ARTIFICIAL, merge_meshes
+    from ljm_re.model.objects import MeshObject
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    win.settings.quality["show_panel_when_ok"] = True
+    tube = S.make_tube_mesh(50, 60, 96, 12)
+    disk = S.make_plane_mesh(40, 10)                       # 穴埋めで生成された人工面を模擬
+    disk.apply_translation([0, 0, 30])
+    V, F, fl, _ = merge_meshes([(tube.vertices, tube.faces, None, None), (disk.vertices, disk.faces, None, None)])
+    fl[len(tube.faces):] |= FLAG_ARTIFICIAL
+    m = MeshObject("人工面つき", V, F)
+    m.face_flags = fl
+    win.doc.add(m)
+    win.viewer.set_selection(m.id, np.ones(len(F), bool), "replace")
+    win.settings.exclude_artificial_in_fit = True
+    win.cmd_fit_cylinder()
+    c = _wait_cand(win)
+    assert len(c.points) == len(tube.vertices)              # 人工面の点は評価にも使わない
+    assert c.status == "ok" and abs(c.feature.diameter - 50) < 1e-4
+    win.on_review_cancel()
+    win.settings.exclude_artificial_in_fit = False
+    win.cmd_fit_cylinder()
+    c2 = _wait_cand(win)
+    assert len(c2.points) == len(V)
+    assert c2.report.metrics["inlier_ratio"] < c.report.metrics["inlier_ratio"]
+    win.on_review_cancel()
+    assert not bot.errors
+
+
+def test_17_export_restrictions_gui(win, monkeypatch, jp_dir, app):
+    import json as _json
+    from ljm_re.gui import dialogs, main_window
+    from ljm_re.model.candidate import quality_state
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    win.settings.quality["show_panel_when_ok"] = True
+    P, N = S.partial_cylinder_points(50, 60, 45, 3000, 0.03, seed=2)
+    win._fit_kind("cylinder", P, N, [])
+    _wait_cand(win)
+    monkeypatch.setattr(QtWidgets.QInputDialog, "getMultiLineText", staticmethod(lambda *a, **k: ("検討用", True)))
+    win.review_panel.b_prov.click()
+    f = win.doc.objects("cylinder")[-1]
+    assert quality_state(f)["adoption"] == "provisional"
+    # 暫定要素から CAD: 警告で「いいえ」→ 作成しない / 「はい」→ 設計検討用として作成
+    monkeypatch.setattr(main_window.MainWindow, "confirm", lambda self, t, x: False)
+    win.tree.select_ids([f.id])
+    win.cmd_cad_from_features()
+    assert not win.doc.objects("cad")
+    monkeypatch.setattr(main_window.MainWindow, "confirm", lambda self, t, x: True)
+    win.tree.select_ids([f.id])
+    win.cmd_cad_from_features()
+    cad = win.doc.objects("cad")[-1]
+    assert cad.recipe["quality_class"] == "provisional"
+    # 製作用 STEP は拒否
+    opts = {"axes": False, "holes": False, "datum": False, "schema": "AP214IS", "purpose": "production"}
+    monkeypatch.setattr(dialogs.ParamDialog, "ask", staticmethod(lambda *a, **k: dict(opts)))
+    win.tree.select_ids([cad.id])
+    nw = len(bot.warnings)
+    win.cmd_export_step()
+    win.runner.wait(60000)
+    assert len(bot.warnings) == nw + 1 and "製作用" in bot.warnings[-1][0]
+    assert not os.path.exists(os.path.join(str(jp_dir), "reconstruction.step"))
+    # 設計検討用は確認のうえ出力し、品質情報ファイルを付ける
+    opts["purpose"] = "design"
+    win.tree.select_ids([cad.id])
+    win.cmd_export_step()
+    assert win.runner.wait(60000)
+    qp = os.path.join(str(jp_dir), "reconstruction_quality.json")
+    assert os.path.exists(os.path.join(str(jp_dir), "reconstruction.step")) and os.path.exists(qp)
+    q = _json.load(open(qp, encoding="utf-8"))
+    assert q["purpose"] == "design" and q["items"][0]["usage_class"] == "provisional"
+    assert q["items"][0]["sources"][0]["reason"] == "検討用"
+    # CSV に品質判定と採用状態
+    win.cmd_export_csv_features(None)
+    import csv
+    rows = list(csv.reader(open(os.path.join(str(jp_dir), "coordinates.csv"), encoding="utf-8-sig")))
+    hdr = next(r for r in rows if r and r[0] == "種類")
+    row = next(r for r in rows if r and r[1] == f.name)
+    assert row[hdr.index("品質判定")] == "要確認（暫定採用）" and row[hdr.index("採用状態")] == "暫定採用"
+    assert not bot.errors, bot.errors
+
+
+def test_19_cancel_and_project_switch(win, monkeypatch, jp_dir, app):
+    from ljm_re.model.document import Document
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    win.settings.quality["show_panel_when_ok"] = False
+    P, N = S.partial_cylinder_points(50, 60, 360, 200000, 0.05, seed=3)
+    # 計算中にプロジェクトを切り替え → 古い結果は新しいプロジェクトに追加されない
+    win._fit_kind("cylinder", P, N, [])
+    win.set_document(Document())
+    assert win.runner.wait(60000)
+    app.processEvents()
+    assert win.pending is None and len(win.doc) == 0
+    # キャンセル → 候補も要素も作られない
+    win._fit_kind("cylinder", P, N, [])
+    win.runner.cancel()
+    assert win.runner.wait(60000)
+    assert win.pending is None and len(win.doc) == 0
+    # 連続実行: 計算中の2回目は受け付けない（警告）
+    win._fit_kind("cylinder", P, N, [])
+    nw = len(bot.warnings)
+    win._fit_kind("cylinder", P, N, [])
+    assert len(bot.warnings) == nw + 1 and "処理中" in bot.warnings[-1][0]
+    assert win.runner.wait(60000)
+    assert len(win.doc.objects("cylinder")) == 1   # 正常・確認省略設定 → 1つだけ登録
+    # NaN を含む点群 → 例外で止まらず「不適切」の候補になる
+    win.settings.quality["show_panel_when_ok"] = True
+    Pn = P[:2000].copy()
+    Pn[5] = np.nan
+    win._fit_kind("cylinder", Pn, None, [])
+    c = _wait_cand(win)
+    assert c.status == "reject" and c.feature is None
+    win.on_review_cancel()
+    assert not bot.errors, bot.errors

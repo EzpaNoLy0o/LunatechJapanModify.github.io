@@ -17,7 +17,8 @@ FEATURE_KINDS = ("point", "hole", "cylinder", "axis", "plane", "sphere", "cs")
 
 HEADER = ["種類", "名前", "分類", "X", "Y", "Z", "方向X", "方向Y", "方向Z", "直径", "半径",
           "RMS残差", "最大残差", "使用点数", "インライア率", "円周カバー[deg]", "直径不確かさ1σ",
-          "算出方法", "安全上重要", "実測確認", "実測値・確認メモ", "警告", "座標系", "元データ"]
+          "算出方法", "安全上重要", "実測確認", "実測値・確認メモ", "警告", "座標系", "元データ",
+          "品質判定", "採用状態", "要再評価", "暫定採用理由", "判定理由"]
 
 
 def _r(v, d):
@@ -74,8 +75,20 @@ def feature_rows(doc, frame: Frame, frame_name: str, decimals: int = 4, ids=None
             "はい" if o.critical else "", "済" if o.verified else ("未確認" if o.critical else ""),
             o.verified_note, " / ".join(getattr(o, "warnings", []) or []),
             frame_name, o.meta.get("source_file", ""),
-        ])
+        ] + _quality_cols(o))
     return rows
+
+
+def _quality_cols(o):
+    from ..model.candidate import ADOPTION_LABELS, quality_state, is_quality_tracked
+    if not is_quality_tracked(o):
+        return ["対象外", "", "", "", ""]
+    st = quality_state(o)
+    q = o.quality or {}
+    rep = q.get("report") or {}
+    reasons = " / ".join(i.get("message", "") for i in rep.get("issues", []))
+    return [st["label"], ADOPTION_LABELS.get(st["adoption"], ""), "要再評価" if st["stale"] else "",
+            q.get("reason", ""), (q.get("stale_reason", "") + " " + reasons).strip()]
 
 
 def unverified_critical(doc) -> list:

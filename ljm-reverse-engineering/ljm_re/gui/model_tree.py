@@ -98,13 +98,23 @@ class ModelTree(QtWidgets.QTreeWidget):
         if o.critical:
             name = ("✔ " if o.verified else "⚠ ") + name
         it.setText(0, name)
-        it.setText(1, self._info(o))
-        it.setCheckState(0, QtCore.Qt.Checked if o.visible else QtCore.Qt.Unchecked)
-        if getattr(o, "warnings", None):
+        info = self._info(o)
+        from ..model.candidate import is_quality_tracked, quality_state
+        from ..core.quality import STATUS_COLORS
+        tip = KIND_LABELS.get(o.kind, o.kind)
+        if is_quality_tracked(o):
+            st = quality_state(o)
+            info = f"[{st['label']}] {info}".strip()
+            col = STATUS_COLORS["review"] if st["stale"] else STATUS_COLORS.get(st["status"], STATUS_COLORS["unevaluated"])
+            it.setForeground(1, QtGui.QBrush(QtGui.QColor(col)))
+            tip += f"\n品質判定: {st['label']}"
+        elif getattr(o, "warnings", None):
             it.setForeground(1, QtGui.QBrush(QtGui.QColor("#f0b35a")))
-            it.setToolTip(0, "\n".join(o.warnings))
-        else:
-            it.setToolTip(0, KIND_LABELS.get(o.kind, o.kind))
+        if getattr(o, "warnings", None):
+            tip += "\n" + "\n".join(o.warnings)
+        it.setText(1, info)
+        it.setCheckState(0, QtCore.Qt.Checked if o.visible else QtCore.Qt.Unchecked)
+        it.setToolTip(0, tip)
         if o.kind == "cs" and self.doc.active_cs_id == o.id:
             f = it.font(0)
             f.setBold(True)

@@ -76,8 +76,16 @@ def make_plate_with_holes(width=100.0, depth=100.0, thickness=10.0, holes=None,
     return m
 
 
-def make_bracket():
+def densify(mesh: trimesh.Trimesh, max_edge: float) -> trimesh.Trimesh:
+    """形状を変えずに三角形を細分化する（実スキャンのような頂点密度にする）."""
+    V, F = trimesh.remesh.subdivide_to_size(mesh.vertices, mesh.faces, max_edge=max_edge, max_iter=20)
+    return trimesh.Trimesh(V, F, process=True)
+
+
+def make_bracket(max_edge: float = 10.0):
     """複数穴ブラケット: ベースプレート(4穴) + 立ち上がりフランジ(1穴).
+
+    max_edge: 実スキャンに近い頂点密度にするための最大辺長 [mm]（0 で細分化しない）。
 
     戻り値 (mesh, truth)。truth に穴の中心・径・軸を記録。
     """
@@ -93,6 +101,8 @@ def make_bracket():
     T[:3, 3] = [0.0, 40.0 + t, 30.0 + t]
     fl.apply_transform(T)
     mesh = trimesh.util.concatenate([base, fl])
+    if max_edge and max_edge > 0:
+        mesh = densify(mesh, max_edge)
     truth = {"holes": []}
     for x, y, d in base_holes:
         truth["holes"].append({"center_top": [x, y, t], "center_bottom": [x, y, 0.0],

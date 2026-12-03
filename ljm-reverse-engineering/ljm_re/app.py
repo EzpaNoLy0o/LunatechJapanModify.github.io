@@ -103,6 +103,8 @@ def self_test(win, out_dir: str = "") -> int:
     win.viewer.set_selection(m.id, region_grow(m.topology, m.topology.nearest_face([0, -30, 8]), 5.0), "replace")
     win.cmd_fit_plane()
     assert win.runner.wait(60000)
+    assert win.pending is not None and win.pending.status == "ok", "plane quality"
+    win.adopt_pending("adopted")
     pl = win.doc.objects("plane")[0]
     assert abs(abs(pl.normal[2]) - 1) < 1e-9 and abs(pl.origin[2] - 8) < 1e-6, "plane fit"
     c = m.topology.centroids
@@ -110,6 +112,11 @@ def self_test(win, out_dir: str = "") -> int:
     win.viewer.set_selection(m.id, wall, "replace")
     win.cmd_fit_cylinder()
     assert win.runner.wait(60000)
+    assert win.pending is not None and win.pending.status != "reject", "cylinder quality"
+    if win.pending.status == "ok":
+        win.adopt_pending("adopted")
+    else:
+        win.adopt_pending("provisional", "自己診断")
     cyl = win.doc.objects("cylinder")[0]
     assert abs(cyl.diameter - 16) < 0.01, f"cylinder fit {cyl.diameter}"
     ok_cad = occ.available()
