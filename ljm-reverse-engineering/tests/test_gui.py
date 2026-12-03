@@ -303,3 +303,28 @@ def test_viewer_picking_and_selection(win, monkeypatch, jp_dir, app):
     v.clear_selection()
     assert not v.selection
     assert not bot.errors
+
+
+def test_move_to_origin(win, monkeypatch, jp_dir, app):
+    """原点へ移動: 外形中心 / 底面中心を原点へ平行移動し、Undo で戻せる."""
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    m, _ = _import_bracket(win, jp_dir)
+    T = np.eye(4)
+    T[:3, 3] = [100.0, -200.0, -300.0]
+    win.doc.transform(win.doc.ids(), T, "遠くへ移動")
+    V0 = m.V.copy()
+    win.tree.select_ids([m.id])
+    win.cmd_move_to_origin()  # 既定: 外形の中心
+    lo, hi = m.V.min(0), m.V.max(0)
+    assert np.allclose((lo + hi) / 2, 0, atol=1e-9)
+    assert np.allclose(m.V - V0, m.V[0] - V0[0])  # 平行移動のみ
+    win.cmd_undo()
+    assert np.allclose(m.V, V0)
+    # 底面の中心
+    from ljm_re.gui import dialogs
+    monkeypatch.setattr(dialogs.ParamDialog, "ask", staticmethod(
+        lambda parent, title, fields, description="": {"ref": m.id, "mode": "bottom", "all": True}))
+    win.cmd_move_to_origin()
+    lo, hi = m.V.min(0), m.V.max(0)
+    assert abs(lo[2]) < 1e-9 and np.allclose(((lo + hi) / 2)[:2], 0, atol=1e-9)
+    assert not bot.errors

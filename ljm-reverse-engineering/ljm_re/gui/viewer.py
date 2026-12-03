@@ -669,10 +669,14 @@ class Viewer3D(QtWidgets.QWidget):
             sp = 10 ** np.floor(np.log10(max(size, 1e-3) / 4))
             if size / sp > 30:
                 sp *= 5
-            ext_lo = np.floor(min(lo[0], lo[1], 0) / sp - 1) * sp
-            ext_hi = np.ceil(max(hi[0], hi[1], 0) / sp + 1) * sp
+            # Z=0 がモデルの高さ範囲内ならワールドの XY 平面、範囲外ならモデルの真下に置く
+            on_origin = lo[2] - 0.05 * size <= 0.0 <= hi[2] + 0.05 * size
+            gz = 0.0 if on_origin else float(lo[2])
+            inc = [0.0] if on_origin else []
+            ext_lo = np.floor(min([lo[0], lo[1]] + inc) / sp - 1) * sp
+            ext_hi = np.ceil(max([hi[0], hi[1]] + inc) / sp + 1) * sp
             ticks = np.arange(ext_lo, ext_hi + 0.5 * sp, sp)
-            segs = [[(t, ext_lo, 0), (t, ext_hi, 0)] for t in ticks] + [[(ext_lo, t, 0), (ext_hi, t, 0)] for t in ticks]
+            segs = [[(t, ext_lo, gz), (t, ext_hi, gz)] for t in ticks] + [[(ext_lo, t, gz), (ext_hi, t, gz)] for t in ticks]
             a = self.plotter.add_mesh(lines_polydata(segs), name="__grid", color=(0.30, 0.34, 0.40),
                                       line_width=1, pickable=False, reset_camera=False, render=False,
                                       lighting=False)

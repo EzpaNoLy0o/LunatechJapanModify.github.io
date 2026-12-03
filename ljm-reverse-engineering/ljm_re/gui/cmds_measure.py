@@ -61,6 +61,8 @@ class MeasureCommands:
         A("cs_321", "座標系: 3平面 (3-2-1)", self.cmd_cs_321)
         A("cs_axis_point", "座標系: 軸＋点", self.cmd_cs_axis_point)
         A("cs_numeric", "座標系: 数値入力", self.cmd_cs_numeric)
+        A("move_to_origin", "原点へ移動（自動）", self.cmd_move_to_origin,
+          tip="スキャンデータの中心（または底面中心）をワールド原点へ平行移動")
         A("align_to_cs", "選択座標系をワールドに合わせる", self.cmd_align_to_cs,
           tip="全オブジェクトを移動し、選択した座標系をワールド座標系に一致させる")
         A("reg_points", "対応点による位置合わせ", self.cmd_register_points)
@@ -337,6 +339,42 @@ class MeasureCommands:
         ], "回転は固定軸 X → Y → Z の順に適用します。作成後もプロパティで編集できます。")
         if v:
             self._add_cs(Frame.from_euler([v["x"], v["y"], v["z"]], v["rx"], v["ry"], v["rz"]), "数値入力")
+
+    def cmd_move_to_origin(self):
+        scans = self.doc.objects(("mesh", "points"))
+        if not scans:
+            self.warn("原点へ移動", "メッシュ/点群がありません。")
+            return
+        sel = self.selected_objects(("mesh", "points"))
+        target = sel[0] if sel else scans[0]
+        v = ParamDialog.ask(self, "原点へ移動（自動）", [
+            ("ref", "基準にするデータ", "choice", target.id, [(o.id, o.name) for o in scans]),
+            ("mode", "原点に合わせる位置", "choice", "center",
+             [("center", "外形の中心"), ("bottom", "底面の中心（Z最小を Z=0 に）"), ("centroid", "頂点の重心")]),
+            ("all", "すべてのオブジェクトを一緒に移動（相対位置を保つ）", "bool", True, None),
+        ], "平行移動のみで、向き（回転）は変えません。元に戻す（Ctrl+Z）で取り消せます。\n"
+           "部品の基準面に合わせたい場合は、座標系を作成して『選択座標系をワールドに合わせる』を使ってください。")
+        if not v:
+            return
+        o = self.doc.get(v["ref"])
+        P = o.V if o.kind == "mesh" else o.P
+        if len(P) == 0:
+            self.warn("原点へ移動", f"{o.name} には点がありません。")
+            return
+        lo, hi = P.min(0), P.max(0)
+        if v["mode"] == "centroid":
+            c = P.mean(0)
+        else:
+            c = 0.5 * (lo + hi)
+            if v["mode"] == "bottom":
+                c[2] = lo[2]
+        T = np.eye(4)
+        T[:3, 3] = -c
+        ids = self.doc.ids() if v["all"] else [o.id] + self._related_ids(o.id)
+        self.doc.transform(ids, T, "原点へ移動")
+        self.viewer.fit_view()
+        self.set_guide(f"原点へ移動: {o.name} を ({-c[0]:+.3f}, {-c[1]:+.3f}, {-c[2]:+.3f}) mm 平行移動しました")
+        log.info("原点へ移動: %s, 移動量 %s", o.name, np.round(-c, 4).tolist())
 
     def cmd_align_to_cs(self):
         cs = self.selected_objects("cs")
