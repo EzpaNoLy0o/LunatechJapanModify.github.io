@@ -592,6 +592,76 @@ class Viewer3D(QtWidgets.QWidget):
                                                   color=(0.3, 1.0, 0.9), line_width=3,
                                                   reset_camera=False, render=False))
 
+    def _build_silhouette(self, o):
+        """元輪郭（黄・細線）、編集後輪郭（シアン・太線）、スプライン（緑）を投影平面上に表示."""
+        pl = o.plane
+        if o.show_original and o.original:
+            lines = [pl.to_3d(c.points) for c in o.original if len(c.points) >= 2]
+            if lines:
+                self._add(o.id, self.plotter.add_mesh(
+                    lines_polydata(lines, [c.closed for c in o.original if len(c.points) >= 2]),
+                    name=f"{o.id}:orig", color=(1.0, 0.82, 0.2), line_width=1.5, reset_camera=False, render=False))
+        if o.edited:
+            sel = o.id in self.highlight
+            lines = [pl.to_3d(c.points) for c in o.edited if len(c.points) >= 2]
+            if lines:
+                self._add(o.id, self.plotter.add_mesh(
+                    lines_polydata(lines, [c.closed for c in o.edited if len(c.points) >= 2]),
+                    name=f"{o.id}:edit", color=(0.2, 0.95, 1.0), line_width=5.5 if sel else 3.5,
+                    reset_camera=False, render=False))
+        sp = []
+        from ..core.sketch_fit import SketchEntity
+        for d in (o.splines or []):
+            if d:
+                sp.append(pl.to_3d(SketchEntity.from_dict(d).sample(400)))
+        if sp:
+            self._add(o.id, self.plotter.add_mesh(lines_polydata(sp), name=f"{o.id}:spl", color=(0.35, 1.0, 0.4),
+                                                  line_width=2.5, reset_camera=False, render=False))
+
+    def show_silhouette_preview(self, plane, contours):
+        """高速プレビューの一時表示（ドキュメントには追加しない）."""
+        self.clear_silhouette_preview(render=False)
+        lines = [plane.to_3d(c.points) for c in contours if len(c.points) >= 2]
+        if lines:
+            a = self.plotter.add_mesh(lines_polydata(lines, [c.closed for c in contours if len(c.points) >= 2]),
+                                      name="__silprev", color=(1.0, 0.4, 1.0), line_width=2.5,
+                                      reset_camera=False, render=False, pickable=False)
+            self._silprev = a
+        self.render()
+
+    def clear_silhouette_preview(self, render=True):
+        a = getattr(self, "_silprev", None)
+        if a is not None:
+            try:
+                self.plotter.remove_actor(a, render=False)
+            except Exception:
+                pass
+        self._silprev = None
+        if render:
+            self.render()
+
+    def view_plane(self, plane, center=None):
+        """2D 表示: DXF と同じ向き（右 = 2D の X = u 軸、上 = Y = v 軸）で平行投影する.
+
+        カメラは u × v の方向に置く。『見たままの向き』なら投影方向そのもの、
+        『ワールド座標を維持』の底面図なら上から見た向き（DXF を Fusion で開いたときと同じ見え方）になる。
+        """
+        cam = self.plotter.camera
+        fp = np.asarray(center if center is not None else cam.focal_point, float)
+        dist = np.linalg.norm(np.array(cam.position) - np.array(cam.focal_point)) or 1000.0
+        self.plotter.enable_parallel_projection()
+        cam.focal_point = tuple(fp)
+        w = np.cross(plane.u, plane.v)
+        cam.position = tuple(fp + w / np.linalg.norm(w) * dist)
+        cam.up = tuple(plane.v)
+        self.plotter.reset_camera()
+        self.render()
+
+    def view_3d(self):
+        if not self.settings.parallel_projection:
+            self.plotter.disable_parallel_projection()
+        self.set_view("iso")
+
     def _build_cad(self, o):
         if o.shape is None:
             return

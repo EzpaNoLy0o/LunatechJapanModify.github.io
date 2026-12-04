@@ -6,11 +6,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from ..model.objects import KIND_LABELS
 
 GROUP_ORDER = ["mesh", "points", "cs", "point", "axis", "plane", "cylinder", "hole", "sphere",
-               "section", "cad", "measurement"]
+               "section", "silhouette", "cad", "measurement"]
 GROUP_TITLES = {
     "mesh": "インポート済みメッシュ", "points": "点群", "cs": "基準座標系", "point": "基準点",
     "axis": "基準軸", "plane": "抽出した平面", "cylinder": "抽出した円筒", "hole": "穴中心 / 円",
-    "sphere": "球", "section": "断面曲線", "cad": "CAD形状", "measurement": "測定結果",
+    "sphere": "球", "section": "断面曲線", "silhouette": "シルエット輪郭", "cad": "CAD形状", "measurement": "測定結果",
 }
 ROLE_ID = QtCore.Qt.UserRole + 1
 
@@ -82,6 +82,8 @@ class ModelTree(QtWidgets.QTreeWidget):
                 return "作業座標系" if self.doc.active_cs_id == o.id else ""
             if k == "section":
                 return f"{len(o.polylines)} 曲線"
+            if k == "silhouette":
+                return f"{o.spec.get('direction', '')} / {len(o.edited)} 輪郭"
             if k == "cad":
                 return o.summary.get("face_types_text", "")
             if k == "measurement":

@@ -20,7 +20,7 @@ from ..core.geometry import (apply_rotation, apply_transform, normalize, orthono
 KIND_LABELS = {
     "mesh": "メッシュ", "points": "点群", "cs": "座標系", "point": "基準点", "axis": "基準軸",
     "plane": "平面", "cylinder": "円筒", "hole": "穴/円", "sphere": "球", "section": "断面曲線",
-    "cad": "CAD形状", "measurement": "測定",
+    "cad": "CAD形状", "measurement": "測定", "silhouette": "シルエット",
 }
 
 DEFAULT_COLORS = {
@@ -28,6 +28,7 @@ DEFAULT_COLORS = {
     "point": (1.0, 0.85, 0.2), "axis": (1.0, 0.45, 0.2), "plane": (0.35, 0.65, 1.0),
     "cylinder": (0.3, 0.9, 0.6), "hole": (1.0, 0.3, 0.6), "sphere": (0.8, 0.5, 1.0),
     "section": (1.0, 0.9, 0.3), "cad": (0.45, 0.8, 0.95), "measurement": (0.95, 0.95, 0.5),
+    "silhouette": (1.0, 0.8, 0.2),
 }
 
 POINT_CATEGORIES = ["", "車体取付穴", "アームピボット", "デフマウント", "エンジンマウント",
@@ -1544,6 +1545,149 @@ class MeasurementObject(SceneObject):
         return props + self.safety_props()
 
 
+# ---------------------------------------------------------------------------
+# シルエット（メッシュの正投影外形）
+# ---------------------------------------------------------------------------
+
+class SilhouetteObject(SceneObject):
+    """投影平面上の 2D 輪郭。元輪郭（抽出結果・不変）と編集後輪郭を別々に保持する."""
+    kind = "silhouette"
+
+    def __init__(self, name="", oid=None):
+        super().__init__(name, oid)
+        self._init_defaults()
+
+    def _init_defaults(self):
+        from ..core.silhouette import ProjectionPlane
+        self.plane = ProjectionPlane(np.zeros(3), np.array([1.0, 0, 0]), np.array([0, 1.0, 0]),
+                                     np.array([0, 0, 1.0]))
+        self.original = []      # list[Contour]
+        self.edited = []        # list[Contour]
+        self.splines = []       # 編集後輪郭ごとのスプライン要素 dict（なし = None）
+        self.spec = {}          # 抽出条件
+        self.info = {}          # 抽出時の統計
+        self.edits = []         # 編集履歴（表示用）
+        self.show_original = True
+
+    def _contours_meta(self, cs):
+        return [{"closed": bool(c.closed), "role": c.role} for c in cs]
+
+    def _data_dict(self):
+        return {"plane": self.plane.to_dict(), "orig_meta": self._contours_meta(self.original),
+                "edit_meta": self._contours_meta(self.edited), "splines": self.splines, "spec": self.spec,
+                "info": self.info, "edits": self.edits, "show_original": self.show_original}
+
+    def _load_data(self, d):
+        from ..core.silhouette import Contour, ProjectionPlane
+        if "plane" in d:
+            self.plane = ProjectionPlane.from_dict(d["plane"])
+        self._orig_meta = d.get("orig_meta", [])
+        self._edit_meta = d.get("edit_meta", [])
+        self.splines = d.get("splines", [])
+        self.spec = d.get("spec", {})
+        self.info = d.get("info", {})
+        self.edits = d.get("edits", [])
+        self.show_original = d.get("show_original", True)
+        # 配列が読み込まれる前の状態（Undo のスナップショット適用時は set_arrays で埋まる）
+        self.original = [Contour(np.zeros((0, 2)), m["closed"], m["role"]) for m in self._orig_meta]
+        self.edited = [Contour(np.zeros((0, 2)), m["closed"], m["role"]) for m in self._edit_meta]
+
+    def arrays(self):
+        a = {f"o{i}": c.points for i, c in enumerate(self.original)}
+        a.update({f"e{i}": c.points for i, c in enumerate(self.edited)})
+        return a
+
+    def set_arrays(self, a):
+        for i, c in enumerate(self.original):
+            if f"o{i}" in a:
+                c.points = np.asarray(a[f"o{i}"], float)
+        for i, c in enumerate(self.edited):
+            if f"e{i}" in a:
+                c.points = np.asarray(a[f"e{i}"], float)
+        self.revision += 1
+
+    def set_edited(self, contours, label: str, splines=None):
+        self.edited = [c.copy() for c in contours]
+        self.splines = splines if splines is not None else [None] * len(self.edited)
+        self.edits = list(self.edits) + [label]
+        self.revision += 1
+
+    def apply_transform(self, T):
+        from ..core.geometry import apply_rotation, apply_transform
+        p = self.plane
+        p.origin = apply_transform(p.origin, T)[0]
+        p.u, p.v, p.n = (r / np.linalg.norm(r) for r in apply_rotation(np.vstack([p.u, p.v, p.n]), T))
+        if p.clip_axis is not None:
+            p.clip_axis = apply_rotation(p.clip_axis, T)[0]
+        self.revision += 1
+
+    def apply_scale(self, s, center=(0, 0, 0)):
+        c = np.asarray(center, float)
+        p = self.plane
+        # 2D 座標は「平面原点基準」なので、中心の面内成分を考慮して相似拡大する
+        c2 = p.to_2d(c[None])[0]
+        for cs in (self.original, self.edited):
+            for k in cs:
+                k.points = (k.points - c2) * s + c2
+        # 平面原点は常にワールド原点を通る n 軸上にある: n 方向の位置だけを相似変換する
+        h = float(np.dot(p.origin, p.n))
+        cn = float(np.dot(c, p.n))
+        p.origin = p.n * ((h - cn) * s + cn)
+        self.splines = [None] * len(self.edited)
+        self.revision += 1
+
+    def bounds_points(self):
+        cs = self.edited or self.original
+        pts = [self.plane.to_3d(c.points) for c in cs if len(c.points)]
+        return np.vstack(pts) if pts else None
+
+    def key_points(self):
+        b = self.bounds_points()
+        return [] if b is None else [("min", b.min(0)), ("max", b.max(0))]
+
+    def properties(self, frame, fmt):
+        from ..core.silhouette import DIRECTION_LABELS, contour_metrics, contours_deviation
+        mo = contour_metrics(self.original)
+        me = contour_metrics(self.edited)
+        dev = contours_deviation(self.original, self.edited) if self.edits else {"hausdorff": 0.0}
+        g = "シルエット"
+        sp = self.spec
+        props = self.common_props() + [
+            Prop("dir", "投影方向", DIRECTION_LABELS.get(sp.get("direction", ""), sp.get("direction", "")), "info", group=g),
+            Prop("conv", "2D 座標", "ワールド座標を維持" if self.plane.convention == "world" else "見たままの向き",
+                 "info", group=g),
+            Prop("axes", "DXF の X / Y 方向 (ワールド)",
+                 f"X={np.round(self.plane.u, 4).tolist()}  Y={np.round(self.plane.v, 4).tolist()}", "info", group=g),
+            Prop("mirror", "視点から見て左右反転", "はい（ワールド座標を維持したため）" if self.plane.mirrored else "いいえ",
+                 "info", group=g),
+            Prop("mode", "抽出モード", {"outer": "外周のみ", "all": "穴を含む全輪郭", "largest": "最大輪郭のみ"}
+                 .get(sp.get("mode"), sp.get("mode", "")), "info", group=g),
+            Prop("quality", "抽出精度", "高精度（厳密）" if sp.get("precise", True) else "高速プレビュー（間引きメッシュ）",
+                 "info", group=g),
+            Prop("clip", "高さ範囲", "全範囲" if not sp.get("clip") else f"{sp['clip'][0]} 〜 {sp['clip'][1]} mm",
+                 "info", group=g),
+            Prop("src_unit", "元データの単位（インポート時の設定）", sp.get("source_unit", "mm"), "info", group=g),
+            Prop("o_n", "元輪郭: 本数 / 頂点数", f"{mo['n']} / {mo.get('n_vertices', 0):,}", "info", group="元輪郭"),
+            Prop("o_len", "元輪郭: 全長", mo["length"], "float", unit="mm", group="元輪郭"),
+            Prop("o_area", "元輪郭: 面積", mo["area"], "float", unit="mm²", group="元輪郭"),
+            Prop("o_w", "最大幅（X 方向）", mo["width"], "float", unit="mm", group="元輪郭"),
+            Prop("o_d", "最大奥行き（Y 方向）", mo["depth"], "float", unit="mm", group="元輪郭"),
+            Prop("e_n", "編集後: 本数 / 頂点数", f"{me['n']} / {me.get('n_vertices', 0):,}", "info", group="編集後輪郭"),
+            Prop("e_len", "編集後: 全長", me["length"], "float", unit="mm", group="編集後輪郭"),
+            Prop("e_area", "編集後: 面積", me["area"], "float", unit="mm²", group="編集後輪郭"),
+            Prop("e_w", "編集後: 最大幅", me["width"], "float", unit="mm", group="編集後輪郭"),
+            Prop("e_d", "編集後: 最大奥行き", me["depth"], "float", unit="mm", group="編集後輪郭"),
+            Prop("dev", "元輪郭との最大偏差（ハウスドルフ）", dev.get("hausdorff"), "float", unit="mm", group="編集後輪郭"),
+            Prop("edits", "編集履歴", " → ".join(self.edits) or "（なし）", "info", group="編集後輪郭"),
+        ]
+        for k, lab in (("method", "アルゴリズム"), ("n_triangles", "処理した三角形数"), ("n_edge_on", "真横向きの三角形（面積ゼロ）"),
+                       ("n_removed_small", "除去した微小輪郭"), ("seconds", "処理時間 [秒]")):
+            if k in self.info:
+                props.append(Prop("i_" + k, lab, self.info[k], "info", group="抽出情報"))
+        return props
+
+
 OBJECT_CLASSES = {c.kind: c for c in (
     MeshObject, PointCloudObject, CoordinateSystemObject, PointFeature, AxisFeature, PlaneFeature,
-    CylinderFeature, HoleFeature, SphereFeature, SectionObject, CadObject, MeasurementObject)}
+    CylinderFeature, HoleFeature, SphereFeature, SectionObject, CadObject, MeasurementObject,
+    SilhouetteObject)}

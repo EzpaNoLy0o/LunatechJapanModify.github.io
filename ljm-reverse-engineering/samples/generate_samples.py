@@ -10,6 +10,7 @@
   multi_cylinder_part.stl         複数の円筒から構成された部品（段付きシャフト + 直交ボス）
   bracket_noisy_points.ply        ノイズを付加した点群（σ=0.05mm）
   partial_cylinder_120deg.stl     部分的に欠損した円筒（120°のみ）
+  front_bumper_surface.stl        フロントバンパー風の湾曲した開いたサーフェス（シルエット抽出用）
   pair_source.ply / pair_target.ply  位置と回転を変えた点群のペア
   truth.json                      すべての真値（寸法・中心・軸・変換行列）
 """
@@ -61,6 +62,10 @@ def main(out_dir=None):
     m = S.make_tube_mesh(50.0, 60.0, 128, 12, arc_deg=120.0)
     export_mesh(os.path.join(out, "partial_cylinder_120deg.stl"), m.vertices, m.faces)
     truth["partial_cylinder_120deg"] = {"diameter": 50, "arc_deg": 120, "axis": [0, 0, 1], "axis_point": [0, 0, 0]}
+
+    bumper, tb = S.make_bumper()
+    export_mesh(os.path.join(out, "front_bumper_surface.stl"), bumper.vertices, bumper.faces)
+    truth["front_bumper_surface"] = {**tb, "use": "シルエット抽出（投影方向 -Z = BOTTOM）の確認用。開いたサーフェス"}
 
     src, tgt, T = S.registration_pair(bracket, 30000, 0.03, seed=2)
     export_mesh(os.path.join(out, "pair_source.ply"), src, None)

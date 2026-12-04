@@ -107,3 +107,76 @@ def export_points_dxf(points, names, path):
         msp.add_text(n, height=2.0, dxfattribs={"layer": "POINTS"}).set_placement(tuple(map(float, p)))
     with open(path, "w", encoding="utf-8", newline="") as f:
         doc.write(f)
+
+
+def export_silhouette_dxf(sil, path, fmt: str = "lwpolyline", include_original: bool = True,
+                          include_edited: bool = True) -> dict:
+    """シルエット輪郭を DXF 出力（Autodesk Fusion での読込を想定）.
+
+    - 単位 mm（$INSUNITS = 4）、原寸 1:1。座標は投影平面の 2D 座標 (u, v) そのもの
+      （ワールド座標維持の設定なら、ワールドの X/Y・Y/Z・X/Z と一致し、左右反転しない）。
+    - 閉曲線は closed の LWPOLYLINE / SPLINE、開曲線は開いたまま。
+    - レイヤー: SIL_ORIGINAL（抽出した元輪郭）, SIL_EDITED（編集後）, SIL_SPLINE（スプライン化した編集後）
+    fmt: 'lwpolyline' / 'spline' / 'both'
+    """
+    import ezdxf
+    from ..core.sketch_fit import SketchEntity
+
+    doc = ezdxf.new("R2018", setup=True)
+    doc.header["$INSUNITS"] = 4
+    doc.header["$MEASUREMENT"] = 1
+    msp = doc.modelspace()
+    for name, col in (("SIL_ORIGINAL", 2), ("SIL_EDITED", 4), ("SIL_SPLINE", 3)):
+        if name not in doc.layers:
+            doc.layers.add(name, color=col)
+    counts = {"lwpolyline": 0, "spline": 0}
+
+    def poly(c, layer):
+        if len(c.points) < 2:
+            return
+        msp.add_lwpolyline([(float(x), float(y)) for x, y in c.points], close=bool(c.closed),
+                           dxfattribs={"layer": layer})
+        counts["lwpolyline"] += 1
+
+    if include_original:
+        for c in sil.original:
+            poly(c, "SIL_ORIGINAL")
+    if include_edited:
+        for i, c in enumerate(sil.edited):
+            if fmt in ("lwpolyline", "both"):
+                poly(c, "SIL_EDITED")
+            if fmt in ("spline", "both"):
+                d = sil.splines[i] if i < len(sil.splines) else None
+                if d:
+                    e = SketchEntity.from_dict(d)
+                    pts = e.sample(max(200, 4 * len(e.ctrl)))
+                    if e.closed:
+                        pts = pts[:-1]
+                else:
+                    pts = c.points
+                if len(pts) < 3:
+                    continue
+                sp = msp.add_spline([(float(x), float(y), 0.0) for x, y in pts], degree=3,
+                                    dxfattribs={"layer": "SIL_SPLINE"})
+                if c.closed:
+                    sp.closed = True
+                counts["spline"] += 1
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        doc.write(f)
+    return counts
+
+
+def silhouette_sidecar(sil, path, dxf_name: str):
+    """DXF に付随する投影平面の情報（原点・軸・単位）を JSON で保存する."""
+    import json
+    p = sil.plane
+    data = {"dxf": dxf_name, "units": "mm", "scale": "1:1",
+            "source_unit_at_import": sil.spec.get("source_unit", "mm"),
+            "projection_direction": sil.spec.get("direction"),
+            "convention": p.convention,
+            "plane_origin_world": p.origin.tolist(),
+            "dxf_x_axis_world": p.u.tolist(), "dxf_y_axis_world": p.v.tolist(),
+            "view_normal_world": p.n.tolist(), "mirrored_as_seen_from_view": bool(p.mirrored),
+            "note": "DXF の (x, y) をワールド座標へ戻すには P = origin + x * X軸 + y * Y軸"}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)

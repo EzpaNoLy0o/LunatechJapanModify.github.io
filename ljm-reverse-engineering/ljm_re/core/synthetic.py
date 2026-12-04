@@ -183,3 +183,24 @@ def registration_pair(mesh: trimesh.Trimesh, n=8000, noise_sigma=0.0, seed=0,
     tgt, _ = sample_surface(mesh, n, noise_sigma, seed + 1)
     tgt = tgt @ R.T + np.asarray(trans)
     return src, tgt, T
+
+
+def make_bumper(nu: int = 360, nv: int = 120, width: float = 1800.0, height: float = 400.0):
+    """フロントバンパーを模した湾曲した開いたサーフェス（単位 mm, 車両前方 = −Y, 上 = +Z）.
+
+    平面形は左右端が後退する湾曲（凹形状）。下端にはリップ状の張り出しがある。
+    戻り値 (mesh, truth): truth に平面形（下から見た外形）の解析式を記録。
+    """
+    s = np.linspace(-width / 2, width / 2, nu)
+    t = np.linspace(0.0, 1.0, nv)
+    S, T = np.meshgrid(s, t, indexing="ij")
+    k = 0.0004
+    y = -k * S ** 2 - 120.0 * np.sin(np.pi * T) - 60.0 * T ** 3
+    V = np.column_stack([S.ravel(), (y + k * (width / 2) ** 2).ravel(), (height * T).ravel()])
+    i, j = np.meshgrid(np.arange(nu - 1), np.arange(nv - 1), indexing="ij")
+    a = (i * nv + j).ravel()
+    b = ((i + 1) * nv + j).ravel()
+    F = np.vstack([np.column_stack([a, b, b + 1]), np.column_stack([a, b + 1, a + 1])])
+    truth = {"k": k, "width": width, "height": height,
+             "note": "y(x,t) = -k x^2 - 120 sin(pi t) - 60 t^3 + k (W/2)^2, z = H t"}
+    return trimesh.Trimesh(V, F, process=False), truth

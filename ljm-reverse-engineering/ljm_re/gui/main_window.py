@@ -20,6 +20,7 @@ from .cmds_cad import CadCommands
 from .cmds_fit import FitCommands
 from .cmds_measure import MeasureCommands
 from .cmds_scan import ScanCommands
+from .cmds_silhouette import SilhouetteCommands
 from .dialogs import ClipDialog, ImportUnitDialog, ParamDialog, ReportDialog
 from .model_tree import ModelTree
 from .property_panel import PropertyPanel
@@ -36,7 +37,8 @@ class _LogBridge(QtCore.QObject):
     message = QtCore.Signal(int, str)
 
 
-class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitCommands, CadCommands):
+class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitCommands, CadCommands,
+                 SilhouetteCommands):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.settings = settings
@@ -372,6 +374,7 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         self._build_measure_actions(A)
         self._build_fit_actions(A)
         self._build_cad_actions(A)
+        self._build_silhouette_actions(A)
         # 設定
         A("settings", "設定…", self.cmd_settings, "Ctrl+,")
         A("log_folder", "ログフォルダを開く", self.cmd_open_log_folder)
@@ -396,8 +399,10 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
         ("形状認識", ["fit_plane", "fit_cylinder", "fit_sphere", "fit_circle", None, "hole_cyl", "hole_section", "hole_auto", None,
                   "pt_create", "pt_3planes", "axis_feature", "axis_2pt", "axis_2planes", None, "fit_options", "quality_settings"]),
         ("CAD再構築", ["sec_axis", "sec_plane", "sec_series", "sec_sketch", "sec_spline", None, "cad_features", "cad_extrude",
-                    "cad_revolve", "cad_loft", "cad_bspline", "cad_boolean", None, "cad_deviation", "feat_deviation"]),
-        ("エクスポート", ["exp_step", "exp_dxf", "exp_csv", "exp_csv_meas", "exp_dist", "exp_json", "exp_mesh", "exp_points_dxf"]),
+                    "cad_revolve", "cad_loft", "cad_bspline", "cad_boolean", None, "cad_deviation", "feat_deviation", None,
+                    "sil_tool", "sil_simplify", "sil_spline", "sil_offset", "sil_delete", "sil_split", "sil_section",
+                    "sil_connect", "sil_symmetry", "sil_reset", "sil_measure", "sil_2d", "sil_3d"]),
+        ("エクスポート", ["exp_step", "exp_dxf", "sil_dxf", "exp_csv", "exp_csv_meas", "exp_dist", "exp_json", "exp_mesh", "exp_points_dxf"]),
         ("設定", ["settings", "quality_settings", None, "shortcuts", "log_folder", "licenses", "about"]),
     ]
 
@@ -415,9 +420,9 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
                   "reg_points", "reg_icp", "reg_eval"],
         "形状認識": ["tool_smart", "tool_rect", "|", "fit_plane", "fit_cylinder", "fit_sphere", "fit_circle", "|", "hole_cyl",
                  "hole_section", "hole_auto", "|", "pt_create", "axis_feature", "fit_options", "quality_settings"],
-        "CAD再構築": ["sec_axis", "sec_series", "sec_plane", "sec_sketch", "|", "cad_features", "cad_extrude", "cad_revolve",
+        "CAD再構築": ["sil_tool", "sil_simplify", "sil_offset", "sil_symmetry", "sil_dxf", "|", "sec_axis", "sec_series", "sec_plane", "sec_sketch", "|", "cad_features", "cad_extrude", "cad_revolve",
                    "cad_loft", "cad_bspline", "cad_boolean", "|", "cad_deviation"],
-        "エクスポート": ["exp_step", "exp_dxf", "exp_csv", "exp_csv_meas", "exp_json", "exp_mesh"],
+        "エクスポート": ["exp_step", "exp_dxf", "sil_dxf", "exp_csv", "exp_csv_meas", "exp_json", "exp_mesh"],
         "設定": ["settings", "quality_settings", "shortcuts", "licenses", "about"],
     }
 
@@ -706,7 +711,8 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
                                                     ("plane", "100×100mmの平面"),
                                                     ("cylinder", "直径50mmの円筒"),
                                                     ("partial", "部分的に欠損した円筒(120°)"),
-                                                    ("noisy", "ノイズ付き点群（ブラケット, σ=0.05mm）")]),
+                                                    ("noisy", "ノイズ付き点群（ブラケット, σ=0.05mm）"),
+                                                    ("bumper", "フロントバンパー風の湾曲サーフェス（シルエット抽出用）")]),
         ], f"真値が既知のテスト用データを生成して読み込みます。\n保存先: {d}")
         if not choice:
             return
@@ -725,6 +731,8 @@ class MainWindow(QtWidgets.QMainWindow, ScanCommands, MeasureCommands, FitComman
             mesh = S.make_tube_mesh(50, 100, 128, 20)
         elif m == "partial":
             mesh = S.make_tube_mesh(50, 60, 128, 12, arc_deg=120)
+        elif m == "bumper":
+            mesh, truth = S.make_bumper()
         else:
             mesh, truth = S.make_bracket()
             pts, nrm = S.sample_surface(mesh, 60000, 0.05, 1)

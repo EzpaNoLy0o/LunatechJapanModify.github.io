@@ -547,3 +547,78 @@ def test_19_cancel_and_project_switch(win, monkeypatch, jp_dir, app):
     assert c.status == "reject" and c.feature is None
     win.on_review_cancel()
     assert not bot.errors, bot.errors
+
+
+# ======================================================================
+# シルエット抽出（完了条件: STL → BOTTOM → バンパー外周 → DXF）
+# ======================================================================
+
+def test_silhouette_bumper_bottom_to_dxf(win, monkeypatch, jp_dir, app):
+    import json as _json
+    import ezdxf
+    import shapely
+    from ljm_re.core import silhouette as SIL
+    bot = DialogBot(monkeypatch, jp_dir, accept=True)
+    b, truth = S.make_bumper()
+    p = os.path.join(str(jp_dir), "フロントバンパー.stl")
+    export_mesh(p, b.vertices, b.faces)
+    win.import_files([p], unit="mm", ask_unit=False)
+    assert win.runner.wait(30000)
+    m = win.doc.objects("mesh")[0]
+    win.cmd_silhouette_tool()
+    dlg = win._sil_dialog
+    assert dlg.isVisible() and dlg.mesh.currentData() == m.id
+    dlg.direction.setCurrentIndex(dlg.direction.findData("-Z"))   # BOTTOM
+    dlg.run(precise=False)                                         # 高速プレビュー（登録しない）
+    assert win.runner.wait(60000)
+    assert win.viewer._silprev is not None and not win.doc.objects("silhouette")
+    dlg.run(precise=True)                                          # 高精度抽出
+    assert win.runner.wait(60000)
+    sil = win.doc.objects("silhouette")[-1]
+    assert win.viewer._silprev is None
+    ref = SIL.extract_silhouette(b.vertices, b.faces, SIL.make_plane("-Z"))
+    assert SIL.contour_metrics(sil.original)["area"] == pytest.approx(ref.geometry.area, rel=1e-9)
+    assert SIL.contours_deviation(sil.original, sil.edited)["hausdorff"] <= 0.1 + 1e-6   # 既定の簡略化 0.1mm
+    assert sil.spec["source_unit"] == "mm" and sil.info["method"] == "arrangement"
+    dlg.view2d()
+    assert win.viewer.plotter.camera.GetParallelProjection()
+    dlg.b_3d.click()
+    # 編集（既定値で実行）
+    for cmd in (win.cmd_sil_simplify, win.cmd_sil_offset, win.cmd_sil_measure, win.cmd_sil_spline,
+                win.cmd_sil_symmetry, win.cmd_sil_reset, win.cmd_sil_simplify):
+        win.tree.select_ids([sil.id])
+        cmd()
+    assert sil.edits and "簡略化" in sil.edits[-1]
+    # 区間抽出（2点クリックをシミュレート）→ Undo
+    win.tree.select_ids([sil.id])
+    win.cmd_sil_section()
+    c = sil.edited[0]
+    tool = win.viewer.tool
+    tool.callback([(sil.plane.to_3d(c.points[[0]])[0], sil.id, ""), (sil.plane.to_3d(c.points[[len(c.points) // 4]])[0], sil.id, "")])
+    assert len(sil.edited) == 1 and not sil.edited[0].closed
+    win.cmd_undo()
+    assert sil.edited[0].closed
+    # DXF 出力（LWPOLYLINE, mm, ワールド座標維持）
+    win.tree.select_ids([sil.id])
+    win.cmd_sil_dxf()
+    dxf = os.path.join(str(jp_dir), "silhouette_mZ.dxf")
+    assert os.path.exists(dxf) and os.path.exists(os.path.join(str(jp_dir), "silhouette_mZ_silhouette.json"))
+    doc = ezdxf.readfile(dxf)
+    assert doc.header["$INSUNITS"] == 4
+    ed = [e for e in doc.modelspace().query("LWPOLYLINE") if e.dxf.layer == "SIL_EDITED"]
+    assert len(ed) == 1 and ed[0].closed
+    pts = np.array([(x, y) for x, y, *_ in ed[0].get_points()])
+    assert pts[:, 0].min() == pytest.approx(-900, abs=0.1) and pts[:, 0].max() == pytest.approx(900, abs=0.1)
+    lo = np.asarray(b.vertices)[:, 1].min()
+    hi = np.asarray(b.vertices)[:, 1].max()
+    assert pts[:, 1].min() == pytest.approx(lo, abs=0.1) and pts[:, 1].max() == pytest.approx(hi, abs=0.1)
+    side = _json.load(open(os.path.join(str(jp_dir), "silhouette_mZ_silhouette.json"), encoding="utf-8"))
+    assert side["dxf_x_axis_world"] == [1.0, 0.0, 0.0] and side["units"] == "mm"
+    # 保存・再読込
+    pp = os.path.join(str(jp_dir), "シルエット.ljmre")
+    assert win.save_project(pp)
+    win.open_project(pp)
+    assert win.runner.wait(30000)
+    s2 = win.doc.objects("silhouette")[-1]
+    assert SIL.contour_metrics(s2.original)["area"] == pytest.approx(ref.geometry.area, rel=1e-9)
+    assert not bot.errors, bot.errors

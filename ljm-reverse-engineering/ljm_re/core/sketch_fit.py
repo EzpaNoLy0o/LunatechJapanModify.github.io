@@ -269,8 +269,11 @@ def fit_spline_2d(points2d, closed: bool = False, tol: float = 0.1, degree: int 
     if len(P) <= degree:
         raise ValueError("スプラインには点が不足しています")
     s = len(P) * (tol / 2.0) ** 2
+    import warnings
     for _ in range(12):
-        tck, u = splprep([P[:, 0], P[:, 1]], s=s, k=degree, per=1 if closed else 0, quiet=2)
+        with warnings.catch_warnings():  # 収束しない場合も到達した誤差 (max_error) で判断する
+            warnings.simplefilter("ignore", RuntimeWarning)
+            tck, u = splprep([P[:, 0], P[:, 1]], s=s, k=degree, per=1 if closed else 0, quiet=2)
         x, y = splev(u, tck)
         err = np.hypot(x - P[:, 0], y - P[:, 1]).max()
         nctrl = len(tck[1][0])
